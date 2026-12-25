@@ -1,6 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { constants, type Dirent } from "node:fs";
-import { access, open, readdir, rename, unlink } from "node:fs/promises";
+import {
+  access,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rename,
+  rmdir,
+  unlink,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   type GitRunResult,
@@ -9,6 +18,8 @@ import {
   runGitWithIndexLockRetry,
 } from "../git/index.js";
 import {
+  createPage as createPageText,
+  generatePageId,
   isValidPageId,
   type Page,
   parsePage,
@@ -19,9 +30,19 @@ import {
   setPageTitle,
 } from "../page/index.js";
 import { withRepoLock } from "./lock.js";
+import {
+  assertDocsDirValid,
+  checkTargetPathAvailable,
+  validateRepoPath,
+} from "./path.js";
 import { pageErrorToRepoError, type ScannedPage, scanDocs } from "./read.js";
+import { slugifyTitle } from "./slug.js";
 import {
   type ChangePageResult,
+  type CreateRepoPageInput,
+  type CreateRepoPageResult,
+  type DeletePageResult,
+  type MovePageResult,
   type PageChanges,
   type RepoError,
   type RepoResult,
@@ -804,6 +825,975 @@ export async function changePageInRepo(
           const detail = error instanceof Error ? error.message : String(error);
           rollbackProblems.push(
             `could not restore "${existing.path}" on disk: ${detail}`,
+          );
+        }
+      }
+
+      const indexErr = await restoreIndexEntryToHead(
+        ctx,
+        existing.path,
+        headBefore !== null,
+      );
+      if (indexErr !== null) {
+        rollbackProblems.push(
+          `could not restore git index for "${existing.path}": ${indexErr}`,
+        );
+      }
+
+      const baseError: RepoError = !commitRes.ok
+        ? {
+            code:
+              commitRes.error.code === "GIT_INDEX_LOCKED"
+                ? "GIT_INDEX_LOCKED"
+                : "GIT_ERROR",
+            message: commitRes.error.message,
+            path: existing.path,
+            paths: [existing.path],
+          }
+        : buildCommitFailureError(ctx, commitRes.value, [existing.path]);
+
+      if (rollbackProblems.length > 0) {
+        return repoErr(
+          "ROLLBACK_FAILED",
+          `${baseError.message} Rollback also failed for "${existing.path}": ${rollbackProblems.join("; ")}.`,
+          {
+            path: existing.path,
+            paths: [existing.path],
+            ...(baseError.gitMessage !== undefined
+              ? { gitMessage: baseError.gitMessage }
+              : {}),
+          },
+        );
+      }
+
+      return { ok: false, error: baseError };
+    },
+    { timeoutMs: ctx.lockTimeoutMs },
+  );
+}
+
+function isErrno(error: unknown, code: string): error is NodeJS.ErrnoException {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as NodeJS.ErrnoException).code === code
+  );
+}
+
+async function ensureParentDirs(
+  repoRoot: string,
+  innerSegments: readonly string[],
+): Promise<RepoResult<readonly string[]>> {
+  const folderSegments = innerSegments.slice(0, -1);
+  const createdDirs: string[] = [];
+  let current = join(repoRoot, "docs");
+
+  for (let i = 0; i < folderSegments.length; i++) {
+    const segment = folderSegments[i];
+    if (segment === undefined) {
+      continue;
+    }
+    current = join(current, segment);
+    try {
+      const stats = await lstat(current);
+      if (stats.isSymbolicLink()) {
+        const offending = ["docs", ...folderSegments.slice(0, i + 1)].join("/");
+        return repoErr(
+          "SYMLINK_NOT_ALLOWED",
+          `Folder "${offending}" is a symbolic link, which is not allowed.`,
+          { path: offending },
+        );
+      }
+      if (!stats.isDirectory()) {
+        const offending = ["docs", ...folderSegments.slice(0, i + 1)].join("/");
+        return repoErr(
+          "INVALID_PATH",
+          `Parent path "${offending}" is not a directory.`,
+          { path: offending },
+        );
+      }
+    } catch (error) {
+      if (!isErrno(error, "ENOENT")) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return repoErr(
+          "IO_ERROR",
+          `Could not inspect folder "${current}": ${detail}.`,
+        );
+      }
+      try {
+        await mkdir(current);
+        createdDirs.push(current);
+      } catch (mkdirErr) {
+        await pruneCreatedDirs(createdDirs);
+        const detail =
+          mkdirErr instanceof Error ? mkdirErr.message : String(mkdirErr);
+        return repoErr(
+          "IO_ERROR",
+          `Could not create folder "${current}": ${detail}.`,
+        );
+      }
+    }
+  }
+
+  return repoOk(createdDirs);
+}
+
+async function pruneCreatedDirs(createdDirs: readonly string[]): Promise<void> {
+  for (let i = createdDirs.length - 1; i >= 0; i--) {
+    const dir = createdDirs[i];
+    if (dir !== undefined) {
+      try {
+        await rmdir(dir);
+      } catch {
+        // Leave non-empty or concurrently used folders intact.
+      }
+    }
+  }
+}
+
+async function chooseAutoCreatePath(
+  repoRoot: string,
+  type: string,
+  created: string,
+  title: string,
+  id: string,
+): Promise<RepoResult<string>> {
+  const docsCheck = await assertDocsDirValid(repoRoot);
+  if (!docsCheck.ok) {
+    return docsCheck;
+  }
+
+  const folderName = type === "diary" ? "diary" : type;
+  const folderRel = `docs/${folderName}`;
+  const folderFull = join(docsCheck.value, folderName);
+
+  // Check docs/ for case-only clash on the type folder and ensure the folder isn't a symlink.
+  let docsEntries: string[];
+  try {
+    docsEntries = await readdir(docsCheck.value);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return repoErr("IO_ERROR", `Could not read "docs" folder: ${detail}.`, {
+      path: "docs",
+    });
+  }
+
+  const lowerFolder = folderName.toLowerCase();
+  const folderMatch = docsEntries.find(
+    (entry) => entry.toLowerCase() === lowerFolder,
+  );
+  if (folderMatch !== undefined && folderMatch !== folderName) {
+    return repoErr(
+      "PATH_EXISTS",
+      `Target folder "${folderRel}" conflicts with existing folder "docs/${folderMatch}" differing only in letter case.`,
+      { path: folderRel, paths: [folderRel, `docs/${folderMatch}`] },
+    );
+  }
+
+  let existingNames = new Set<string>();
+  try {
+    const folderStats = await lstat(folderFull);
+    if (folderStats.isSymbolicLink()) {
+      return repoErr(
+        "SYMLINK_NOT_ALLOWED",
+        `Folder "${folderRel}" is a symbolic link, which is not allowed.`,
+        { path: folderRel },
+      );
+    }
+    if (!folderStats.isDirectory()) {
+      return repoErr(
+        "INVALID_PATH",
+        `"${folderRel}" exists and is not a directory.`,
+        { path: folderRel },
+      );
+    }
+    const entries = await readdir(folderFull);
+    existingNames = new Set(entries.map((entry) => entry.toLowerCase()));
+  } catch (error) {
+    if (!isErrno(error, "ENOENT")) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return repoErr(
+        "IO_ERROR",
+        `Could not inspect "${folderRel}": ${detail}.`,
+        { path: folderRel },
+      );
+    }
+  }
+
+  const slug = slugifyTitle(title, id);
+  const stem = type === "diary" ? `${created}-${slug}` : slug;
+  const baseFile = `${stem}.md`;
+  const chosenFile = existingNames.has(baseFile.toLowerCase())
+    ? `${stem}-${id.toLowerCase()}.md`
+    : baseFile;
+
+  const chosenPath = `${folderRel}/${chosenFile}`;
+  const available = await checkTargetPathAvailable(repoRoot, chosenPath);
+  if (!available.ok) {
+    return available;
+  }
+
+  return repoOk(chosenPath);
+}
+
+export async function createPageInRepo(
+  ctx: RepoContext,
+  input: CreateRepoPageInput,
+  writer: Writer,
+): Promise<RepoResult<CreateRepoPageResult>> {
+  const validWriter = validateWriter(writer);
+  if (!validWriter.ok) {
+    return validWriter;
+  }
+
+  if (typeof input !== "object" || input === null) {
+    return repoErr("INVALID_INPUT", "createPage input must be an object.");
+  }
+
+  if (input.path !== undefined) {
+    const pathValid = validateRepoPath(input.path);
+    if (!pathValid.ok) {
+      return pathValid;
+    }
+  }
+
+  // Pre-validate page fields before acquiring the lock.
+  const dryRun = createPageText({
+    id: "0000000",
+    type: input.type,
+    title: input.title,
+    created: input.created,
+    ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
+    ...(input.body !== undefined ? { body: input.body } : {}),
+  });
+  if (!dryRun.ok) {
+    return { ok: false, error: pageErrorToRepoError(dryRun.error, input.path) };
+  }
+
+  return withRepoLock(
+    ctx.gitCommonDir,
+    async () => {
+      const writable = await assertRepoWritable(ctx);
+      if (!writable.ok) {
+        return writable;
+      }
+
+      const scanned = await scanDocs(ctx.root);
+      if (!scanned.ok) {
+        return scanned;
+      }
+
+      const id = generatePageId((candidate) =>
+        scanned.value.allIds.has(candidate),
+      );
+      const createdText = createPageText({
+        id,
+        type: input.type,
+        title: input.title,
+        created: input.created,
+        ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
+        ...(input.body !== undefined ? { body: input.body } : {}),
+      });
+      if (!createdText.ok) {
+        return {
+          ok: false,
+          error: pageErrorToRepoError(createdText.error, input.path),
+        };
+      }
+
+      const pageBytes = Buffer.from(createdText.value, "utf8");
+      const parsed = parsePage(pageBytes);
+      if (!parsed.ok) {
+        return {
+          ok: false,
+          error: pageErrorToRepoError(parsed.error, input.path),
+        };
+      }
+      const newPage = parsed.value;
+
+      let targetRelPath: string;
+      if (input.path !== undefined) {
+        const available = await checkTargetPathAvailable(ctx.root, input.path);
+        if (!available.ok) {
+          return available;
+        }
+        targetRelPath = input.path;
+      } else {
+        const chosen = await chooseAutoCreatePath(
+          ctx.root,
+          newPage.type,
+          newPage.created,
+          newPage.title,
+          newPage.id,
+        );
+        if (!chosen.ok) {
+          return chosen;
+        }
+        targetRelPath = chosen.value;
+      }
+
+      const validatedPath = validateRepoPath(targetRelPath);
+      if (!validatedPath.ok) {
+        return validatedPath;
+      }
+      const innerSegments = validatedPath.value;
+      const targetFullPath = join(ctx.root, "docs", ...innerSegments);
+
+      const dirCreation = await ensureParentDirs(ctx.root, innerSegments);
+      if (!dirCreation.ok) {
+        return dirCreation;
+      }
+      const createdDirs = dirCreation.value;
+
+      await cleanupLeftoverTempFiles(dirname(targetFullPath));
+
+      try {
+        await writeFileAtomically(targetFullPath, pageBytes);
+      } catch (error) {
+        await pruneCreatedDirs(createdDirs);
+        const detail = error instanceof Error ? error.message : String(error);
+        return repoErr(
+          "IO_ERROR",
+          `Failed to write "${targetRelPath}": ${detail}.`,
+          { path: targetRelPath },
+        );
+      }
+
+      const headBefore = await getHeadSha(ctx);
+      const addRes = await runGitWithIndexLockRetry(
+        ["add", "--", targetRelPath],
+        {
+          cwd: ctx.root,
+          ...(ctx.gitEnv !== undefined ? { env: ctx.gitEnv } : {}),
+        },
+        ctx.indexLockTimeoutMs,
+      );
+
+      if (!addRes.ok || addRes.value.timedOut || addRes.value.exitCode !== 0) {
+        const diskBytes = await readExactFileBytes(targetFullPath);
+        if (diskBytes?.equals(pageBytes)) {
+          try {
+            await unlink(targetFullPath);
+          } catch {
+            // Reported below if rollback fails.
+          }
+        }
+        await pruneCreatedDirs(createdDirs);
+
+        if (!addRes.ok) {
+          return repoErr(
+            addRes.error.code === "GIT_INDEX_LOCKED"
+              ? "GIT_INDEX_LOCKED"
+              : "GIT_ERROR",
+            addRes.error.message,
+            { path: targetRelPath },
+          );
+        }
+        return repoErr(
+          addRes.value.timedOut ? "GIT_TIMEOUT" : "COMMIT_FAILED",
+          `Could not stage "${targetRelPath}": ${gitStderrText(addRes.value)}.`,
+          { path: targetRelPath, gitMessage: gitStderrText(addRes.value) },
+        );
+      }
+
+      const commitMessage = `create ${newPage.type} ${newPage.id}: ${newPage.title}`;
+      const commitEnv: Record<string, string | undefined> = {
+        ...ctx.gitEnv,
+        ...writerAuthorEnv(validWriter.value),
+      };
+
+      const commitRes = await runGitWithIndexLockRetry(
+        [
+          "commit",
+          "--only",
+          "--cleanup=verbatim",
+          "-F",
+          "-",
+          "--",
+          targetRelPath,
+        ],
+        {
+          cwd: ctx.root,
+          timeoutMs: ctx.commitTimeoutMs,
+          input: `${commitMessage}\n`,
+          env: commitEnv,
+        },
+        ctx.indexLockTimeoutMs,
+      );
+
+      if (
+        commitRes.ok &&
+        !commitRes.value.timedOut &&
+        commitRes.value.exitCode === 0
+      ) {
+        const headAfter = await getHeadSha(ctx);
+        if (headAfter !== null) {
+          return repoOk({
+            page: newPage,
+            path: targetRelPath,
+            commit: headAfter,
+          });
+        }
+      }
+
+      const verifiedSha = await verifyCommittedState(
+        ctx,
+        headBefore,
+        commitMessage,
+        [{ path: targetRelPath, bytes: pageBytes }],
+      );
+      if (verifiedSha !== null) {
+        return repoOk({
+          page: newPage,
+          path: targetRelPath,
+          commit: verifiedSha,
+        });
+      }
+
+      const rollbackProblems: string[] = [];
+      const indexErr = await restoreIndexEntryToHead(ctx, targetRelPath, false);
+      if (indexErr !== null) {
+        rollbackProblems.push(
+          `could not unstage "${targetRelPath}": ${indexErr}`,
+        );
+      }
+
+      const diskBytes = await readExactFileBytes(targetFullPath);
+      if (diskBytes?.equals(pageBytes)) {
+        try {
+          await unlink(targetFullPath);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          rollbackProblems.push(
+            `could not remove "${targetRelPath}": ${detail}`,
+          );
+        }
+      }
+      await pruneCreatedDirs(createdDirs);
+
+      const baseError: RepoError = !commitRes.ok
+        ? {
+            code:
+              commitRes.error.code === "GIT_INDEX_LOCKED"
+                ? "GIT_INDEX_LOCKED"
+                : "GIT_ERROR",
+            message: commitRes.error.message,
+            path: targetRelPath,
+            paths: [targetRelPath],
+          }
+        : buildCommitFailureError(ctx, commitRes.value, [targetRelPath]);
+
+      if (rollbackProblems.length > 0) {
+        return repoErr(
+          "ROLLBACK_FAILED",
+          `${baseError.message} Rollback also failed for "${targetRelPath}": ${rollbackProblems.join("; ")}.`,
+          {
+            path: targetRelPath,
+            paths: [targetRelPath],
+            ...(baseError.gitMessage !== undefined
+              ? { gitMessage: baseError.gitMessage }
+              : {}),
+          },
+        );
+      }
+
+      return { ok: false, error: baseError };
+    },
+    { timeoutMs: ctx.lockTimeoutMs },
+  );
+}
+
+export async function movePageInRepo(
+  ctx: RepoContext,
+  id: string,
+  baseVersion: string,
+  newPath: string,
+  writer: Writer,
+): Promise<RepoResult<MovePageResult>> {
+  const validWriter = validateWriter(writer);
+  if (!validWriter.ok) {
+    return validWriter;
+  }
+
+  if (!isValidPageId(id)) {
+    return repoErr(
+      "INVALID_ID",
+      `Invalid page ID "${id}": must be 7 upper-case characters from 0-9 and A-Z excluding I, L, O, and U.`,
+      { id },
+    );
+  }
+
+  if (typeof baseVersion !== "string" || baseVersion.length === 0) {
+    return repoErr(
+      "INVALID_INPUT",
+      "baseVersion must be the non-empty version string returned when reading the page.",
+    );
+  }
+
+  const parsedTarget = validateRepoPath(newPath);
+  if (!parsedTarget.ok) {
+    return parsedTarget;
+  }
+
+  return withRepoLock(
+    ctx.gitCommonDir,
+    async () => {
+      const writable = await assertRepoWritable(ctx);
+      if (!writable.ok) {
+        return writable;
+      }
+
+      const scanned = await scanDocs(ctx.root);
+      if (!scanned.ok) {
+        return scanned;
+      }
+
+      const duplicate = scanned.value.duplicates.get(id);
+      if (duplicate !== undefined) {
+        const conflictPaths = duplicate.map((item) => item.path);
+        return repoErr(
+          "DUPLICATE_ID",
+          `Duplicate page ID "${id}" found in multiple files: ${conflictPaths.join(", ")}. Give each page a unique ID before moving it.`,
+          { id, paths: conflictPaths },
+        );
+      }
+
+      const existing = scanned.value.byId.get(id);
+      if (existing === undefined) {
+        return repoErr(
+          "CONFLICT",
+          `Page "${id}" no longer exists (it was deleted since you read it). Re-read the repository state before trying again.`,
+          {
+            id,
+            currentText: null,
+            currentVersion: null,
+            currentPath: null,
+          },
+        );
+      }
+
+      if (existing.page.version !== baseVersion) {
+        return repoErr(
+          "CONFLICT",
+          `Page "${id}" at "${existing.path}" changed since you read it. Re-read the page and try moving it again.`,
+          {
+            id,
+            path: existing.path,
+            currentText: existing.text,
+            currentVersion: existing.page.version,
+            currentPath: existing.path,
+          },
+        );
+      }
+
+      const available = await checkTargetPathAvailable(ctx.root, newPath);
+      if (!available.ok) {
+        return available;
+      }
+
+      const outsideCommitted = await commitOutsideEditIfNeeded(ctx, existing);
+      if (!outsideCommitted.ok) {
+        return outsideCommitted;
+      }
+
+      const targetSegments = parsedTarget.value;
+      const targetFullPath = join(ctx.root, "docs", ...targetSegments);
+
+      const dirCreation = await ensureParentDirs(ctx.root, targetSegments);
+      if (!dirCreation.ok) {
+        return dirCreation;
+      }
+      const createdDirs = dirCreation.value;
+
+      await cleanupLeftoverTempFiles(dirname(targetFullPath));
+      if (dirname(targetFullPath) !== dirname(existing.fullPath)) {
+        await cleanupLeftoverTempFiles(dirname(existing.fullPath));
+      }
+
+      try {
+        await writeFileAtomically(
+          targetFullPath,
+          existing.bytes,
+          existing.mode,
+        );
+      } catch (error) {
+        await pruneCreatedDirs(createdDirs);
+        const detail = error instanceof Error ? error.message : String(error);
+        return repoErr(
+          "IO_ERROR",
+          `Failed to write moved page to "${newPath}": ${detail}. "${existing.path}" was left untouched.`,
+          { path: newPath, paths: [existing.path, newPath] },
+        );
+      }
+
+      try {
+        await unlink(existing.fullPath);
+      } catch (error) {
+        const targetBytes = await readExactFileBytes(targetFullPath);
+        if (targetBytes?.equals(existing.bytes)) {
+          try {
+            await unlink(targetFullPath);
+          } catch {
+            // Best-effort cleanup.
+          }
+        }
+        await pruneCreatedDirs(createdDirs);
+        const detail = error instanceof Error ? error.message : String(error);
+        return repoErr(
+          "IO_ERROR",
+          `Failed to remove original file "${existing.path}" during move to "${newPath}": ${detail}.`,
+          { path: existing.path, paths: [existing.path, newPath] },
+        );
+      }
+
+      const headBefore = await getHeadSha(ctx);
+      const addRes = await runGitWithIndexLockRetry(
+        ["add", "--", newPath],
+        {
+          cwd: ctx.root,
+          ...(ctx.gitEnv !== undefined ? { env: ctx.gitEnv } : {}),
+        },
+        ctx.indexLockTimeoutMs,
+      );
+
+      if (!addRes.ok || addRes.value.timedOut || addRes.value.exitCode !== 0) {
+        if (!(await pathExists(existing.fullPath))) {
+          try {
+            await writeFileAtomically(
+              existing.fullPath,
+              existing.bytes,
+              existing.mode,
+            );
+          } catch {
+            // Handled below.
+          }
+        }
+        const targetBytes = await readExactFileBytes(targetFullPath);
+        if (targetBytes?.equals(existing.bytes)) {
+          try {
+            await unlink(targetFullPath);
+          } catch {
+            // Handled below.
+          }
+        }
+        await pruneCreatedDirs(createdDirs);
+
+        if (!addRes.ok) {
+          return repoErr(
+            addRes.error.code === "GIT_INDEX_LOCKED"
+              ? "GIT_INDEX_LOCKED"
+              : "GIT_ERROR",
+            addRes.error.message,
+            { path: newPath, paths: [existing.path, newPath] },
+          );
+        }
+        return repoErr(
+          addRes.value.timedOut ? "GIT_TIMEOUT" : "COMMIT_FAILED",
+          `Could not stage moved file "${newPath}": ${gitStderrText(addRes.value)}.`,
+          {
+            path: newPath,
+            paths: [existing.path, newPath],
+            gitMessage: gitStderrText(addRes.value),
+          },
+        );
+      }
+
+      const commitMessage = `move ${existing.page.type} ${existing.page.id}: ${existing.page.title}`;
+      const commitEnv: Record<string, string | undefined> = {
+        ...ctx.gitEnv,
+        ...writerAuthorEnv(validWriter.value),
+      };
+
+      const commitRes = await runGitWithIndexLockRetry(
+        [
+          "commit",
+          "--only",
+          "--cleanup=verbatim",
+          "-F",
+          "-",
+          "--",
+          existing.path,
+          newPath,
+        ],
+        {
+          cwd: ctx.root,
+          timeoutMs: ctx.commitTimeoutMs,
+          input: `${commitMessage}\n`,
+          env: commitEnv,
+        },
+        ctx.indexLockTimeoutMs,
+      );
+
+      if (
+        commitRes.ok &&
+        !commitRes.value.timedOut &&
+        commitRes.value.exitCode === 0
+      ) {
+        const headAfter = await getHeadSha(ctx);
+        if (headAfter !== null) {
+          return repoOk({
+            page: existing.page,
+            path: newPath,
+            commit: headAfter,
+          });
+        }
+      }
+
+      const verifiedSha = await verifyCommittedState(
+        ctx,
+        headBefore,
+        commitMessage,
+        [
+          { path: existing.path, bytes: null },
+          { path: newPath, bytes: existing.bytes },
+        ],
+      );
+      if (verifiedSha !== null) {
+        return repoOk({
+          page: existing.page,
+          path: newPath,
+          commit: verifiedSha,
+        });
+      }
+
+      const rollbackProblems: string[] = [];
+      if (!(await pathExists(existing.fullPath))) {
+        try {
+          await writeFileAtomically(
+            existing.fullPath,
+            existing.bytes,
+            existing.mode,
+          );
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          rollbackProblems.push(
+            `could not restore "${existing.path}": ${detail}`,
+          );
+        }
+      }
+
+      const targetBytes = await readExactFileBytes(targetFullPath);
+      if (targetBytes?.equals(existing.bytes)) {
+        try {
+          await unlink(targetFullPath);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          rollbackProblems.push(`could not remove "${newPath}": ${detail}`);
+        }
+      }
+      await pruneCreatedDirs(createdDirs);
+
+      const newIndexErr = await restoreIndexEntryToHead(ctx, newPath, false);
+      if (newIndexErr !== null) {
+        rollbackProblems.push(`could not unstage "${newPath}": ${newIndexErr}`);
+      }
+      const oldIndexErr = await restoreIndexEntryToHead(
+        ctx,
+        existing.path,
+        headBefore !== null,
+      );
+      if (oldIndexErr !== null) {
+        rollbackProblems.push(
+          `could not restore git index for "${existing.path}": ${oldIndexErr}`,
+        );
+      }
+
+      const affectedPaths = [existing.path, newPath];
+      const baseError: RepoError = !commitRes.ok
+        ? {
+            code:
+              commitRes.error.code === "GIT_INDEX_LOCKED"
+                ? "GIT_INDEX_LOCKED"
+                : "GIT_ERROR",
+            message: commitRes.error.message,
+            path: newPath,
+            paths: affectedPaths,
+          }
+        : buildCommitFailureError(ctx, commitRes.value, affectedPaths);
+
+      if (rollbackProblems.length > 0) {
+        return repoErr(
+          "ROLLBACK_FAILED",
+          `${baseError.message} Rollback also failed for "${existing.path}" / "${newPath}": ${rollbackProblems.join("; ")}.`,
+          {
+            path: newPath,
+            paths: affectedPaths,
+            ...(baseError.gitMessage !== undefined
+              ? { gitMessage: baseError.gitMessage }
+              : {}),
+          },
+        );
+      }
+
+      return { ok: false, error: baseError };
+    },
+    { timeoutMs: ctx.lockTimeoutMs },
+  );
+}
+
+export async function deletePageInRepo(
+  ctx: RepoContext,
+  id: string,
+  baseVersion: string,
+  writer: Writer,
+): Promise<RepoResult<DeletePageResult>> {
+  const validWriter = validateWriter(writer);
+  if (!validWriter.ok) {
+    return validWriter;
+  }
+
+  if (!isValidPageId(id)) {
+    return repoErr(
+      "INVALID_ID",
+      `Invalid page ID "${id}": must be 7 upper-case characters from 0-9 and A-Z excluding I, L, O, and U.`,
+      { id },
+    );
+  }
+
+  if (typeof baseVersion !== "string" || baseVersion.length === 0) {
+    return repoErr(
+      "INVALID_INPUT",
+      "baseVersion must be the non-empty version string returned when reading the page.",
+    );
+  }
+
+  return withRepoLock(
+    ctx.gitCommonDir,
+    async () => {
+      const writable = await assertRepoWritable(ctx);
+      if (!writable.ok) {
+        return writable;
+      }
+
+      const scanned = await scanDocs(ctx.root);
+      if (!scanned.ok) {
+        return scanned;
+      }
+
+      const duplicate = scanned.value.duplicates.get(id);
+      if (duplicate !== undefined) {
+        const conflictPaths = duplicate.map((item) => item.path);
+        return repoErr(
+          "DUPLICATE_ID",
+          `Duplicate page ID "${id}" found in multiple files: ${conflictPaths.join(", ")}. Give each page a unique ID before deleting it.`,
+          { id, paths: conflictPaths },
+        );
+      }
+
+      const existing = scanned.value.byId.get(id);
+      if (existing === undefined) {
+        return repoErr(
+          "CONFLICT",
+          `Page "${id}" no longer exists (it was deleted since you read it). Re-read the repository state before trying again.`,
+          {
+            id,
+            currentText: null,
+            currentVersion: null,
+            currentPath: null,
+          },
+        );
+      }
+
+      if (existing.page.version !== baseVersion) {
+        return repoErr(
+          "CONFLICT",
+          `Page "${id}" at "${existing.path}" changed since you read it. Re-read the page before deleting it.`,
+          {
+            id,
+            path: existing.path,
+            currentText: existing.text,
+            currentVersion: existing.page.version,
+            currentPath: existing.path,
+          },
+        );
+      }
+
+      const outsideCommitted = await commitOutsideEditIfNeeded(ctx, existing);
+      if (!outsideCommitted.ok) {
+        return outsideCommitted;
+      }
+
+      await cleanupLeftoverTempFiles(dirname(existing.fullPath));
+
+      try {
+        await unlink(existing.fullPath);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return repoErr(
+          "IO_ERROR",
+          `Failed to delete "${existing.path}": ${detail}.`,
+          { path: existing.path },
+        );
+      }
+
+      const headBefore = await getHeadSha(ctx);
+      const commitMessage = `delete ${existing.page.type} ${existing.page.id}: ${existing.page.title}`;
+      const commitEnv: Record<string, string | undefined> = {
+        ...ctx.gitEnv,
+        ...writerAuthorEnv(validWriter.value),
+      };
+
+      const commitRes = await runGitWithIndexLockRetry(
+        [
+          "commit",
+          "--only",
+          "--cleanup=verbatim",
+          "-F",
+          "-",
+          "--",
+          existing.path,
+        ],
+        {
+          cwd: ctx.root,
+          timeoutMs: ctx.commitTimeoutMs,
+          input: `${commitMessage}\n`,
+          env: commitEnv,
+        },
+        ctx.indexLockTimeoutMs,
+      );
+
+      if (
+        commitRes.ok &&
+        !commitRes.value.timedOut &&
+        commitRes.value.exitCode === 0
+      ) {
+        const headAfter = await getHeadSha(ctx);
+        if (headAfter !== null) {
+          return repoOk({
+            page: existing.page,
+            path: existing.path,
+            commit: headAfter,
+          });
+        }
+      }
+
+      const verifiedSha = await verifyCommittedState(
+        ctx,
+        headBefore,
+        commitMessage,
+        [{ path: existing.path, bytes: null }],
+      );
+      if (verifiedSha !== null) {
+        return repoOk({
+          page: existing.page,
+          path: existing.path,
+          commit: verifiedSha,
+        });
+      }
+
+      const rollbackProblems: string[] = [];
+      if (!(await pathExists(existing.fullPath))) {
+        try {
+          await writeFileAtomically(
+            existing.fullPath,
+            existing.bytes,
+            existing.mode,
+          );
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          rollbackProblems.push(
+            `could not restore "${existing.path}": ${detail}`,
           );
         }
       }

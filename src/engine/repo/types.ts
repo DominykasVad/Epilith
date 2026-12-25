@@ -78,6 +78,33 @@ export interface ReadPageResult {
   readonly version: string;
 }
 
+export interface CreateRepoPageInput {
+  readonly type: string;
+  readonly title: string;
+  readonly created: string;
+  readonly tickets?: readonly string[];
+  readonly body?: string;
+  readonly path?: string;
+}
+
+export interface CreateRepoPageResult {
+  readonly page: Page;
+  readonly path: string;
+  readonly commit: string;
+}
+
+export interface MovePageResult {
+  readonly page: Page;
+  readonly path: string;
+  readonly commit: string;
+}
+
+export interface DeletePageResult {
+  readonly page: Page;
+  readonly path: string;
+  readonly commit: string;
+}
+
 export interface PassageReplacement {
   readonly old: string;
   readonly new: string;
@@ -110,12 +137,27 @@ export interface Repo {
   readonly gitCommonDir: string;
   listPages(): Promise<RepoResult<ListPagesResult>>;
   readPage(id: string): Promise<RepoResult<ReadPageResult>>;
+  createPage(
+    input: CreateRepoPageInput,
+    writer: Writer,
+  ): Promise<RepoResult<CreateRepoPageResult>>;
   changePage(
     id: string,
     baseVersion: string,
     changes: PageChanges,
     writer: Writer,
   ): Promise<RepoResult<ChangePageResult>>;
+  movePage(
+    id: string,
+    baseVersion: string,
+    newPath: string,
+    writer: Writer,
+  ): Promise<RepoResult<MovePageResult>>;
+  deletePage(
+    id: string,
+    baseVersion: string,
+    writer: Writer,
+  ): Promise<RepoResult<DeletePageResult>>;
 }
 
 export function repoOk<T>(value: T): RepoResult<T> {

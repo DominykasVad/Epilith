@@ -10,8 +10,15 @@ import {
 import { DEFAULT_LOCK_TIMEOUT_MS } from "./lock.js";
 import { assertDocsDirValid } from "./path.js";
 import { listPages, readPage } from "./read.js";
-import { changePageInRepo, type RepoContext } from "./save.js";
 import {
+  changePageInRepo,
+  createPageInRepo,
+  deletePageInRepo,
+  movePageInRepo,
+  type RepoContext,
+} from "./save.js";
+import {
+  type CreateRepoPageInput,
   type OpenRepoOptions,
   type PageChanges,
   type Repo,
@@ -167,11 +174,21 @@ export async function openRepo(
     gitCommonDir,
     listPages: () => listPages(root),
     readPage: (id: string) => readPage(root, id),
+    createPage: (input: CreateRepoPageInput, writer: Writer) =>
+      createPageInRepo(ctx, input, writer),
     changePage: (
       id: string,
       baseVersion: string,
       changes: PageChanges,
       writer: Writer,
     ) => changePageInRepo(ctx, id, baseVersion, changes, writer),
+    movePage: (
+      id: string,
+      baseVersion: string,
+      newPath: string,
+      writer: Writer,
+    ) => movePageInRepo(ctx, id, baseVersion, newPath, writer),
+    deletePage: (id: string, baseVersion: string, writer: Writer) =>
+      deletePageInRepo(ctx, id, baseVersion, writer),
   });
 }

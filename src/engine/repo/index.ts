@@ -13,9 +13,14 @@ export {
   validateRepoPath,
 } from "./path.js";
 export { listPages, readPage } from "./read.js";
+export { SLUG_MAX_LENGTH, slugifyTitle } from "./slug.js";
 export type {
   ChangePageResult,
+  CreateRepoPageInput,
+  CreateRepoPageResult,
+  DeletePageResult,
   ListPagesResult,
+  MovePageResult,
   OpenRepoOptions,
   PageChanges,
   PageEntry,
