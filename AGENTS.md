@@ -87,6 +87,11 @@ The first ticket creates these scripts.
 4. The PR description says what changed, what you verified and how, and what
    you did not verify.
 
+CI is split by area (draft PRs are skipped until marked ready for review):
+`ci-general.yml` runs on every PR and push to `main` (workflows, whitespace,
+5 MiB limit, secrets, offline Markdown links), and `ci-engine.yml` runs when
+`src/`, `test/`, or package/toolchain config changes (engine, CLI and MCP).
+
 ## Hard rules
 
 ### Scope
