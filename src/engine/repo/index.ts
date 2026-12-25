@@ -1,3 +1,10 @@
+export {
+  acquireRepoLock,
+  DEFAULT_LOCK_TIMEOUT_MS,
+  type RepoLockHandle,
+  type RepoLockOptions,
+  withRepoLock,
+} from "./lock.js";
 export { openRepo } from "./open.js";
 export {
   assertDocsDirValid,
