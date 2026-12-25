@@ -1,15 +1,25 @@
 import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { gitStderrText, runGit, STRIPPED_GIT_ENV_VARS } from "../git/index.js";
+import {
+  DEFAULT_COMMIT_TIMEOUT_MS,
+  DEFAULT_INDEX_LOCK_TIMEOUT_MS,
+  gitStderrText,
+  runGit,
+  STRIPPED_GIT_ENV_VARS,
+} from "../git/index.js";
+import { DEFAULT_LOCK_TIMEOUT_MS } from "./lock.js";
 import { assertDocsDirValid } from "./path.js";
 import { listPages, readPage } from "./read.js";
+import { changePageInRepo, type RepoContext } from "./save.js";
 import {
   type OpenRepoOptions,
+  type PageChanges,
   type Repo,
   type RepoResult,
   repoErr,
   repoOk,
 } from "./types.js";
+import type { Writer } from "./writer.js";
 
 const STRIPPED_SET = new Set<string>(STRIPPED_GIT_ENV_VARS);
 
@@ -140,11 +150,28 @@ export async function openRepo(
     return docsCheck;
   }
 
+  const ctx: RepoContext = {
+    root,
+    gitDir,
+    gitCommonDir,
+    commitTimeoutMs: options?.commitTimeoutMs ?? DEFAULT_COMMIT_TIMEOUT_MS,
+    lockTimeoutMs: options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
+    indexLockTimeoutMs:
+      options?.indexLockTimeoutMs ?? DEFAULT_INDEX_LOCK_TIMEOUT_MS,
+    ...(safeGitEnv !== undefined ? { gitEnv: safeGitEnv } : {}),
+  };
+
   return repoOk({
     root,
     gitDir,
     gitCommonDir,
     listPages: () => listPages(root),
     readPage: (id: string) => readPage(root, id),
+    changePage: (
+      id: string,
+      baseVersion: string,
+      changes: PageChanges,
+      writer: Writer,
+    ) => changePageInRepo(ctx, id, baseVersion, changes, writer),
   });
 }

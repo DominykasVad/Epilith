@@ -1,4 +1,5 @@
 import type { Page, PageError } from "../page/index.js";
+import type { Writer } from "./writer.js";
 
 export type RepoErrorCode =
   | "REPO_NOT_FOUND"
@@ -77,12 +78,44 @@ export interface ReadPageResult {
   readonly version: string;
 }
 
+export interface PassageReplacement {
+  readonly old: string;
+  readonly new: string;
+}
+
+export interface PageChanges {
+  readonly title?: string;
+  readonly tickets?: readonly string[] | null;
+  readonly body?: string;
+  readonly passages?: readonly PassageReplacement[];
+}
+
+export type ChangePageResult =
+  | {
+      readonly changed: true;
+      readonly page: Page;
+      readonly path: string;
+      readonly commit: string;
+    }
+  | {
+      readonly changed: false;
+      readonly page: Page;
+      readonly path: string;
+      readonly commit: null;
+    };
+
 export interface Repo {
   readonly root: string;
   readonly gitDir: string;
   readonly gitCommonDir: string;
   listPages(): Promise<RepoResult<ListPagesResult>>;
   readPage(id: string): Promise<RepoResult<ReadPageResult>>;
+  changePage(
+    id: string,
+    baseVersion: string,
+    changes: PageChanges,
+    writer: Writer,
+  ): Promise<RepoResult<ChangePageResult>>;
 }
 
 export function repoOk<T>(value: T): RepoResult<T> {
