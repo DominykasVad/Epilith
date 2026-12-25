@@ -290,6 +290,119 @@ describe("page mutations", () => {
     }
   });
 
+  it("refuses unsupported header layouts instead of returning a broken page", () => {
+    // 1. Header ending with a YAML document-end '...' line, then adding tickets.
+    const withDocEnd = [
+      "---",
+      "id: P7K2MXA",
+      "type: spec",
+      "title: Has doc end",
+      "created: 2026-12-25",
+      "...",
+      "---",
+      "Body\n",
+    ].join("\n");
+    expect(parsePage(toBytes(withDocEnd)).ok).toBe(true);
+    const docEndRes = setPageTickets(withDocEnd, ["446S4N6"]);
+    expect(docEndRes.ok).toBe(false);
+    if (!docEndRes.ok) {
+      expect(docEndRes.error.code).toBe("UNSUPPORTED_LAYOUT");
+      expect(docEndRes.error.field).toBe("tickets");
+      expect(docEndRes.error.message).toContain("tickets");
+      expect(docEndRes.error.message).toMatch(/not changed/i);
+    }
+
+    // 2. Top-level flow mapping header, then setPageTitle with flow-breaking characters.
+    const flowHeader =
+      "---\n{id: P7K2MXA, type: spec, title: Old, created: 2026-12-25}\n---\nBody\n";
+    const flowTitleRes = setPageTitle(flowHeader, "a, b} c");
+    expect(flowTitleRes.ok).toBe(false);
+    if (!flowTitleRes.ok) {
+      expect(flowTitleRes.error.code).toBe("INVALID_YAML");
+      expect(flowTitleRes.error.message).toMatch(/one field per line/i);
+    }
+
+    // 3. Top-level flow mapping header with trailing comma, then setPageTickets.
+    const flowHeaderTrailingComma =
+      "---\n{id: P7K2MXA, type: spec, title: Old, created: 2026-12-25,}\n---\nBody\n";
+    const flowTicketsRes = setPageTickets(flowHeaderTrailingComma, ["446S4N6"]);
+    expect(flowTicketsRes.ok).toBe(false);
+    if (!flowTicketsRes.ok) {
+      expect(flowTicketsRes.error.code).toBe("INVALID_YAML");
+      expect(flowTicketsRes.error.message).toMatch(/one field per line/i);
+    }
+
+    // 4. Explicit '?' key syntax for tickets, then setPageTickets.
+    const explicitKey = [
+      "---",
+      "id: P7K2MXA",
+      "type: spec",
+      "title: Explicit key",
+      "created: 2026-12-25",
+      "? tickets",
+      ": - AAAAAAA",
+      "---",
+      "Body\n",
+    ].join("\n");
+    expect(parsePage(toBytes(explicitKey)).ok).toBe(true);
+    const explicitKeyRes = setPageTickets(explicitKey, ["446S4N6"]);
+    expect(explicitKeyRes.ok).toBe(false);
+    if (!explicitKeyRes.ok) {
+      expect(explicitKeyRes.error.code).toBe("UNSUPPORTED_LAYOUT");
+      expect(explicitKeyRes.error.field).toBe("tickets");
+      expect(explicitKeyRes.error.message).toContain("tickets");
+      expect(explicitKeyRes.error.message).toMatch(/not changed/i);
+    }
+  });
+
+  it("still updates multi-line YAML source titles and folded >- titles cleanly", () => {
+    const multiLineTitle = [
+      "---",
+      "id: P7K2MXA",
+      "type: spec",
+      "title:",
+      "  Hello",
+      "  world",
+      "created: 2026-12-25",
+      "---",
+      "Body\n",
+    ].join("\n");
+
+    const parsedMulti = parsePage(toBytes(multiLineTitle));
+    expect(parsedMulti.ok && parsedMulti.value.title).toBe("Hello world");
+
+    const updatedMulti = setPageTitle(multiLineTitle, "Updated title");
+    expect(updatedMulti.ok).toBe(true);
+    if (updatedMulti.ok) {
+      const reparsed = parsePage(toBytes(updatedMulti.value));
+      expect(reparsed.ok && reparsed.value.title).toBe("Updated title");
+      expect(reparsed.ok && reparsed.value.body).toBe("Body\n");
+    }
+
+    const foldedTitle = [
+      "---",
+      "id: P7K2MXA",
+      "type: spec",
+      "title: >-",
+      "  Hello",
+      "  folded",
+      "created: 2026-12-25",
+      "---",
+      "Body\n",
+    ].join("\n");
+
+    const parsedFolded = parsePage(toBytes(foldedTitle));
+    expect(parsedFolded.ok && parsedFolded.value.title).toBe("Hello folded");
+
+    const updatedFolded = setPageTitle(foldedTitle, "Plain replacement");
+    expect(updatedFolded.ok).toBe(true);
+    if (updatedFolded.ok) {
+      const reparsed = parsePage(toBytes(updatedFolded.value));
+      expect(reparsed.ok && reparsed.value.title).toBe("Plain replacement");
+      expect(reparsed.ok && reparsed.value.created).toBe("2026-12-25");
+    }
+  });
+
   it("replaces the body while leaving the header byte-for-byte identical and preserving CRLF", () => {
     const crlfPage = [
       "---",

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   isNode,
   isPair,
@@ -9,6 +10,7 @@ import {
   type YAMLMap,
 } from "yaml";
 import { formatTicketsFlow, formatYamlScalar } from "./format.js";
+import { parsePage } from "./parse.js";
 import {
   err,
   MAX_FILE_BYTES,
@@ -29,6 +31,17 @@ import {
 interface ParsedPageSource {
   readonly split: FrontmatterSplit;
   readonly header: ParsedHeader;
+}
+
+interface ExpectedPageState {
+  readonly id: string;
+  readonly type: string;
+  readonly title: string;
+  readonly created: string;
+  readonly tickets?: readonly string[];
+  readonly extra: Readonly<Record<string, unknown>>;
+  readonly body: string;
+  readonly changedField: string;
 }
 
 function parseSource(text: string): PageResult<ParsedPageSource> {
@@ -53,11 +66,30 @@ function parseSource(text: string): PageResult<ParsedPageSource> {
   return ok({ split: split.value, header: header.value });
 }
 
+function ticketsEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === undefined || b === undefined) {
+    return a === b;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function finalize(
   split: FrontmatterSplit,
   headerContent: string,
   closeLine: string,
   body: string,
+  expected: ExpectedPageState,
 ): PageResult<string> {
   const headerBytes = Buffer.byteLength(headerContent, "utf8");
   if (headerBytes > MAX_HEADER_BYTES) {
@@ -68,11 +100,31 @@ function finalize(
   }
 
   const result = split.bom + split.openLine + headerContent + closeLine + body;
-  const totalBytes = Buffer.byteLength(result, "utf8");
-  if (totalBytes > MAX_FILE_BYTES) {
+  const resultBytes = Buffer.from(result, "utf8");
+  if (resultBytes.byteLength > MAX_FILE_BYTES) {
     return err(
       "FILE_TOO_LARGE",
-      `Updated page is ${totalBytes} bytes, which exceeds the ${MAX_FILE_BYTES}-byte (2 MiB) limit.`,
+      `Updated page is ${resultBytes.byteLength} bytes, which exceeds the ${MAX_FILE_BYTES}-byte (2 MiB) limit.`,
+    );
+  }
+
+  // Re-parse the edited text to guarantee we never return an unreadable or silently altered page.
+  const reparsed = parsePage(resultBytes);
+  const matches =
+    reparsed.ok &&
+    reparsed.value.id === expected.id &&
+    reparsed.value.type === expected.type &&
+    reparsed.value.title === expected.title &&
+    reparsed.value.created === expected.created &&
+    ticketsEqual(reparsed.value.tickets, expected.tickets) &&
+    isDeepStrictEqual(reparsed.value.extra, expected.extra) &&
+    reparsed.value.body === expected.body;
+
+  if (!matches) {
+    return err(
+      "UNSUPPORTED_LAYOUT",
+      `Could not safely update "${expected.changedField}" because of the page YAML layout; the page was not changed. Simplify "${expected.changedField}" or surrounding header formatting by hand and try again.`,
+      expected.changedField,
     );
   }
 
@@ -98,38 +150,6 @@ function lineStartOffset(text: string, offset: number): number {
 
 function normalizeNewLines(text: string, eol: LineEnding): string {
   return eol === "\r\n" ? text.replace(/\r?\n/g, "\r\n") : text;
-}
-
-function removeFlowMapEntry(
-  headerContent: string,
-  rootMap: YAMLMap,
-  targetPair: Pair<Scalar<string>, Node | null>,
-): string {
-  const items = rootMap.items;
-  const index = items.indexOf(targetPair);
-  const kRange = targetPair.key.range;
-  const vRange = targetPair.value?.range;
-  if (index === -1 || !kRange || !vRange) {
-    return headerContent;
-  }
-
-  if (index > 0) {
-    const prev = items[index - 1];
-    const prevValueRange = isNode(prev?.value) ? prev.value.range : undefined;
-    const prevKeyRange = isNode(prev?.key) ? prev.key.range : undefined;
-    const prevEnd = prevValueRange?.[1] ?? prevKeyRange?.[1];
-    if (prevEnd !== undefined) {
-      return headerContent.slice(0, prevEnd) + headerContent.slice(vRange[1]);
-    }
-  }
-
-  const next = items[index + 1];
-  const nextStart = isNode(next?.key) ? next.key.range?.[0] : undefined;
-  if (nextStart !== undefined) {
-    return headerContent.slice(0, kRange[0]) + headerContent.slice(nextStart);
-  }
-
-  return headerContent.slice(0, kRange[0]) + headerContent.slice(vRange[1]);
 }
 
 export function setPageTitle(text: string, title: string): PageResult<string> {
@@ -165,7 +185,16 @@ export function setPageTitle(text: string, title: string): PageResult<string> {
     trailingBreak +
     split.headerContent.slice(vRange[1]);
 
-  return finalize(split, newHeaderContent, split.closeLine, split.body);
+  return finalize(split, newHeaderContent, split.closeLine, split.body, {
+    id: header.id,
+    type: header.type,
+    title: titleValid.value,
+    created: header.created,
+    ...(header.tickets !== undefined ? { tickets: header.tickets } : {}),
+    extra: header.extra,
+    body: split.body,
+    changedField: "title",
+  });
 }
 
 export function setPageTickets(
@@ -199,13 +228,6 @@ export function setPageTickets(
         `${keySlice}: ${formatted}${split.eol}` +
         split.headerContent.slice(vRange[2]);
     }
-  } else if (header.rootMap.flow && header.rootMap.range) {
-    const closeBrace = header.rootMap.range[1] - 1;
-    const sep = header.rootMap.items.length > 0 ? ", " : "";
-    newHeaderContent =
-      split.headerContent.slice(0, closeBrace) +
-      `${sep}tickets: ${formatted}` +
-      split.headerContent.slice(closeBrace);
   } else {
     const firstKey = header.rootMap.items[0]?.key;
     const firstKeyRange = isNode(firstKey) ? firstKey.range : undefined;
@@ -223,7 +245,16 @@ export function setPageTickets(
     newHeaderContent = `${prefix}${indent}tickets: ${formatted}${split.eol}`;
   }
 
-  return finalize(split, newHeaderContent, split.closeLine, split.body);
+  return finalize(split, newHeaderContent, split.closeLine, split.body, {
+    id: header.id,
+    type: header.type,
+    title: header.title,
+    created: header.created,
+    tickets: ticketsValid.value,
+    extra: header.extra,
+    body: split.body,
+    changedField: "tickets",
+  });
 }
 
 export function removePageTickets(text: string): PageResult<string> {
@@ -232,29 +263,24 @@ export function removePageTickets(text: string): PageResult<string> {
 
   const { split, header } = parsed.value;
   const existing = findRootPair(header.rootMap, "tickets");
-  if (!existing) {
+  if (!existing?.key.range || !existing.value?.range) {
     return ok(text);
   }
 
-  if (!existing.key.range || !existing.value?.range) {
-    return ok(text);
-  }
+  const start = lineStartOffset(split.headerContent, existing.key.range[0]);
+  const end = existing.value.range[2];
+  const newHeaderContent =
+    split.headerContent.slice(0, start) + split.headerContent.slice(end);
 
-  let newHeaderContent: string;
-  if (header.rootMap.flow) {
-    newHeaderContent = removeFlowMapEntry(
-      split.headerContent,
-      header.rootMap,
-      existing,
-    );
-  } else {
-    const start = lineStartOffset(split.headerContent, existing.key.range[0]);
-    const end = existing.value.range[2];
-    newHeaderContent =
-      split.headerContent.slice(0, start) + split.headerContent.slice(end);
-  }
-
-  return finalize(split, newHeaderContent, split.closeLine, split.body);
+  return finalize(split, newHeaderContent, split.closeLine, split.body, {
+    id: header.id,
+    type: header.type,
+    title: header.title,
+    created: header.created,
+    extra: header.extra,
+    body: split.body,
+    changedField: "tickets",
+  });
 }
 
 export function replacePageBody(
@@ -264,7 +290,7 @@ export function replacePageBody(
   const parsed = parseSource(text);
   if (!parsed.ok) return parsed;
 
-  const { split } = parsed.value;
+  const { split, header } = parsed.value;
   const normalizedBody = normalizeNewLines(newBody, split.eol);
   // If the original file ended at '---' with no trailing newline, add one before a non-empty body.
   const closeLine =
@@ -272,7 +298,16 @@ export function replacePageBody(
       ? `${split.closeLine}${split.eol}`
       : split.closeLine;
 
-  return finalize(split, split.headerContent, closeLine, normalizedBody);
+  return finalize(split, split.headerContent, closeLine, normalizedBody, {
+    id: header.id,
+    type: header.type,
+    title: header.title,
+    created: header.created,
+    ...(header.tickets !== undefined ? { tickets: header.tickets } : {}),
+    extra: header.extra,
+    body: normalizedBody,
+    changedField: "body",
+  });
 }
 
 export function replacePagePassage(
@@ -290,7 +325,7 @@ export function replacePagePassage(
   const parsed = parseSource(text);
   if (!parsed.ok) return parsed;
 
-  const { split } = parsed.value;
+  const { split, header } = parsed.value;
   const firstIndex = split.body.indexOf(oldPassage);
   if (firstIndex === -1) {
     return err(
@@ -312,5 +347,14 @@ export function replacePagePassage(
     normalizedNew +
     split.body.slice(firstIndex + oldPassage.length);
 
-  return finalize(split, split.headerContent, split.closeLine, updatedBody);
+  return finalize(split, split.headerContent, split.closeLine, updatedBody, {
+    id: header.id,
+    type: header.type,
+    title: header.title,
+    created: header.created,
+    ...(header.tickets !== undefined ? { tickets: header.tickets } : {}),
+    extra: header.extra,
+    body: updatedBody,
+    changedField: "body",
+  });
 }

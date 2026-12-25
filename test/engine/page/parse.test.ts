@@ -502,4 +502,15 @@ describe("parsePage", () => {
     expect(result.ok).toBe(true);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
+
+  it("refuses top-level inline brace headers while still allowing flow tickets lists", () => {
+    const flowHeader =
+      "---\n{id: P7K2MXA, type: spec, title: Inline, created: 2026-12-25}\n---\nBody\n";
+    const result = parsePage(toBytes(flowHeader));
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe("INVALID_YAML");
+      expect(result.error.message).toMatch(/one field per line/i);
+    }
+  });
 });

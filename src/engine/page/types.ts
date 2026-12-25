@@ -21,7 +21,8 @@ export type PageErrorCode =
   | "INVALID_FIELD"
   | "EMPTY_PASSAGE"
   | "PASSAGE_NOT_FOUND"
-  | "PASSAGE_AMBIGUOUS";
+  | "PASSAGE_AMBIGUOUS"
+  | "UNSUPPORTED_LAYOUT";
 
 export interface PageError {
   readonly code: PageErrorCode;

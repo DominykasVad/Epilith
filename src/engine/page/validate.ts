@@ -419,6 +419,13 @@ export function parseHeader(headerContent: string): PageResult<ParsedHeader> {
     );
   }
 
+  if (doc.contents.flow) {
+    return err(
+      "INVALID_YAML",
+      "Page header must not use inline brace syntax ({...}). Write one field per line instead.",
+    );
+  }
+
   const rootMap = doc.contents;
   const pairsByKey = new Map<string, Pair<Scalar<string>, Node | null>>();
 
