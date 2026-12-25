@@ -106,7 +106,35 @@ export function validateTypeField(value: string): PageResult<string> {
   return ok(value);
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if ((code >= 0x00 && code <= 0x1f) || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validateWellFormedText(
+  value: string,
+  field: string,
+): PageResult<string> {
+  if (!value.isWellFormed()) {
+    return err(
+      "INVALID_FIELD",
+      `Invalid field "${field}": contains unpaired UTF-16 surrogates. Provide well-formed Unicode text.`,
+      field,
+    );
+  }
+  return ok(value);
+}
+
 export function validateTitleField(value: string): PageResult<string> {
+  const wellFormed = validateWellFormedText(value, "title");
+  if (!wellFormed.ok) {
+    return wellFormed;
+  }
   if (LINE_BREAK_PATTERN.test(value)) {
     return err(
       "INVALID_FIELD",
@@ -114,8 +142,16 @@ export function validateTitleField(value: string): PageResult<string> {
       "title",
     );
   }
+  if (hasControlChar(value)) {
+    return err(
+      "INVALID_FIELD",
+      'Invalid field "title": must not contain control characters (U+0000 to U+001F or U+007F to U+009F).',
+      "title",
+    );
+  }
   const trimmed = value.trim();
-  if (trimmed.length < TITLE_MIN_LENGTH || trimmed.length > TITLE_MAX_LENGTH) {
+  const charCount = [...trimmed].length;
+  if (charCount < TITLE_MIN_LENGTH || charCount > TITLE_MAX_LENGTH) {
     return err(
       "INVALID_FIELD",
       `Invalid field "title": must be between ${TITLE_MIN_LENGTH} and ${TITLE_MAX_LENGTH} characters after trimming.`,

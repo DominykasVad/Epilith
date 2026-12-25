@@ -513,4 +513,57 @@ describe("parsePage", () => {
       expect(result.error.message).toMatch(/one field per line/i);
     }
   });
+
+  it("counts title length by Unicode characters and refuses control characters", () => {
+    const emoji150 = "😀".repeat(150);
+    const emoji200 = "😀".repeat(200);
+    const emoji201 = "😀".repeat(201);
+
+    const ok150 = parsePage(
+      toBytes(
+        `---\nid: P7K2MXA\ntype: spec\ntitle: ${emoji150}\ncreated: 2026-12-25\n---\n`,
+      ),
+    );
+    expect(ok150.ok && ok150.value.title).toBe(emoji150);
+
+    const ok200 = parsePage(
+      toBytes(
+        `---\nid: P7K2MXA\ntype: spec\ntitle: ${emoji200}\ncreated: 2026-12-25\n---\n`,
+      ),
+    );
+    expect(ok200.ok && ok200.value.title).toBe(emoji200);
+
+    const bad201 = parsePage(
+      toBytes(
+        `---\nid: P7K2MXA\ntype: spec\ntitle: ${emoji201}\ncreated: 2026-12-25\n---\n`,
+      ),
+    );
+    expect(bad201.ok).toBe(false);
+    if (!bad201.ok) {
+      expect(bad201.error.code).toBe("INVALID_FIELD");
+      expect(bad201.error.field).toBe("title");
+    }
+
+    const controlTitles = [
+      '"has\\0null"',
+      '"has\\ttab"',
+      '"has\\x1funit"',
+      '"has\\x7fdel"',
+      '"has\\Nnel"',
+      '"has\\x9fapc"',
+    ];
+    for (const ctrl of controlTitles) {
+      const res = parsePage(
+        toBytes(
+          `---\nid: P7K2MXA\ntype: spec\ntitle: ${ctrl}\ncreated: 2026-12-25\n---\n`,
+        ),
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.code).toBe("INVALID_FIELD");
+        expect(res.error.field).toBe("title");
+        expect(res.error.message).toContain("title");
+      }
+    }
+  });
 });

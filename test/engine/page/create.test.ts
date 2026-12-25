@@ -173,4 +173,65 @@ describe("createPage", () => {
       expect(badTickets.error.message).toContain("tickets");
     }
   });
+
+  it("handles emoji title length and refuses control characters and unpaired surrogates", () => {
+    const emoji150 = "😀".repeat(150);
+    const createdEmoji = createPage({
+      id: "P7K2MXA",
+      type: "spec",
+      title: emoji150,
+      created: "2026-12-25",
+    });
+    expect(createdEmoji.ok).toBe(true);
+
+    const tooLongEmoji = createPage({
+      id: "P7K2MXA",
+      type: "spec",
+      title: "😀".repeat(201),
+      created: "2026-12-25",
+    });
+    expect(tooLongEmoji.ok).toBe(false);
+    if (!tooLongEmoji.ok) {
+      expect(tooLongEmoji.error.field).toBe("title");
+    }
+
+    for (const badChar of ["\u0000", "\u001f", "\u007f", "\u0085", "\u009f"]) {
+      const ctrlRes = createPage({
+        id: "P7K2MXA",
+        type: "spec",
+        title: `Bad${badChar}title`,
+        created: "2026-12-25",
+      });
+      expect(ctrlRes.ok).toBe(false);
+      if (!ctrlRes.ok) {
+        expect(ctrlRes.error.field).toBe("title");
+        expect(ctrlRes.error.message).toMatch(/control/i);
+      }
+    }
+
+    const badTitleSurrogate = createPage({
+      id: "P7K2MXA",
+      type: "spec",
+      title: "Broken \uD800 title",
+      created: "2026-12-25",
+    });
+    expect(badTitleSurrogate.ok).toBe(false);
+    if (!badTitleSurrogate.ok) {
+      expect(badTitleSurrogate.error.field).toBe("title");
+      expect(badTitleSurrogate.error.message).toMatch(/surrogate/i);
+    }
+
+    const badBodySurrogate = createPage({
+      id: "P7K2MXA",
+      type: "spec",
+      title: "Valid",
+      created: "2026-12-25",
+      body: "Broken \uDC00 body",
+    });
+    expect(badBodySurrogate.ok).toBe(false);
+    if (!badBodySurrogate.ok) {
+      expect(badBodySurrogate.error.field).toBe("body");
+      expect(badBodySurrogate.error.message).toMatch(/surrogate/i);
+    }
+  });
 });

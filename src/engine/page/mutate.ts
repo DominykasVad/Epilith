@@ -26,6 +26,7 @@ import {
   splitFrontmatter,
   validateTicketsList,
   validateTitleField,
+  validateWellFormedText,
 } from "./validate.js";
 
 interface ParsedPageSource {
@@ -45,6 +46,13 @@ interface ExpectedPageState {
 }
 
 function parseSource(text: string): PageResult<ParsedPageSource> {
+  if (!text.isWellFormed()) {
+    return err(
+      "INVALID_UTF8",
+      "Page text contains unpaired UTF-16 surrogates and cannot be encoded as valid UTF-8.",
+    );
+  }
+
   const totalBytes = Buffer.byteLength(text, "utf8");
   if (totalBytes > MAX_FILE_BYTES) {
     return err(
@@ -287,6 +295,9 @@ export function replacePageBody(
   text: string,
   newBody: string,
 ): PageResult<string> {
+  const bodyValid = validateWellFormedText(newBody, "body");
+  if (!bodyValid.ok) return bodyValid;
+
   const parsed = parseSource(text);
   if (!parsed.ok) return parsed;
 
@@ -322,11 +333,18 @@ export function replacePagePassage(
     );
   }
 
+  const oldValid = validateWellFormedText(oldPassage, "oldPassage");
+  if (!oldValid.ok) return oldValid;
+
+  const newValid = validateWellFormedText(newPassage, "newPassage");
+  if (!newValid.ok) return newValid;
+
   const parsed = parseSource(text);
   if (!parsed.ok) return parsed;
 
   const { split, header } = parsed.value;
-  const firstIndex = split.body.indexOf(oldPassage);
+  const normalizedOld = normalizeNewLines(oldPassage, split.eol);
+  const firstIndex = split.body.indexOf(normalizedOld);
   if (firstIndex === -1) {
     return err(
       "PASSAGE_NOT_FOUND",
@@ -334,7 +352,7 @@ export function replacePagePassage(
     );
   }
 
-  if (split.body.indexOf(oldPassage, firstIndex + 1) !== -1) {
+  if (split.body.indexOf(normalizedOld, firstIndex + 1) !== -1) {
     return err(
       "PASSAGE_AMBIGUOUS",
       "Old passage matched more than once in the page body. Include more surrounding text so it matches only one place.",
@@ -345,7 +363,7 @@ export function replacePagePassage(
   const updatedBody =
     split.body.slice(0, firstIndex) +
     normalizedNew +
-    split.body.slice(firstIndex + oldPassage.length);
+    split.body.slice(firstIndex + normalizedOld.length);
 
   return finalize(split, split.headerContent, split.closeLine, updatedBody, {
     id: header.id,

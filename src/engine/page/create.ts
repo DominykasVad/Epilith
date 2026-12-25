@@ -13,6 +13,7 @@ import {
   validateTicketsList,
   validateTitleField,
   validateTypeField,
+  validateWellFormedText,
 } from "./validate.js";
 
 export function createPage(input: CreatePageInput): PageResult<string> {
@@ -55,6 +56,8 @@ export function createPage(input: CreatePageInput): PageResult<string> {
   }
 
   const rawBody = input.body ?? "";
+  const bodyValid = validateWellFormedText(rawBody, "body");
+  if (!bodyValid.ok) return bodyValid;
   let bodyPart: string;
   if (rawBody.length === 0) {
     bodyPart = "";

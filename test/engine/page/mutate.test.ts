@@ -529,5 +529,133 @@ describe("page mutations", () => {
         ].join("\r\n"),
       );
     }
+
+    // CRLF file with a two-line LF oldPassage: found once succeeds and keeps CRLF.
+    const crlfTwoLineOnce = [
+      "---",
+      "id: P7K2MXA",
+      "type: spec",
+      "title: CRLF two-line",
+      "created: 2026-12-25",
+      "---",
+      "Intro",
+      "Alpha",
+      "Beta",
+      "Outro",
+      "",
+    ].join("\r\n");
+    const replacedTwoLine = replacePagePassage(
+      crlfTwoLineOnce,
+      "Alpha\nBeta",
+      "Gamma\nDelta",
+    );
+    expect(replacedTwoLine.ok).toBe(true);
+    if (replacedTwoLine.ok) {
+      expect(replacedTwoLine.value).toBe(
+        [
+          "---",
+          "id: P7K2MXA",
+          "type: spec",
+          "title: CRLF two-line",
+          "created: 2026-12-25",
+          "---",
+          "Intro",
+          "Gamma",
+          "Delta",
+          "Outro",
+          "",
+        ].join("\r\n"),
+      );
+    }
+
+    // CRLF file with a two-line LF oldPassage appearing twice is refused as ambiguous.
+    const crlfTwoLineTwice = [
+      "---",
+      "id: P7K2MXA",
+      "type: spec",
+      "title: CRLF two-line dup",
+      "created: 2026-12-25",
+      "---",
+      "Alpha",
+      "Beta",
+      "Middle",
+      "Alpha",
+      "Beta",
+      "",
+    ].join("\r\n");
+    const dupTwoLine = replacePagePassage(
+      crlfTwoLineTwice,
+      "Alpha\nBeta",
+      "Gamma\nDelta",
+    );
+    expect(dupTwoLine.ok).toBe(false);
+    if (!dupTwoLine.ok) {
+      expect(dupTwoLine.error.code).toBe("PASSAGE_AMBIGUOUS");
+      expect(dupTwoLine.error.message).toMatch(/more than once/i);
+    }
+  });
+
+  it("refuses control characters in title and unpaired surrogates in title, body, passages, and source text", () => {
+    const valid = [
+      "---",
+      "id: P7K2MXA",
+      "type: spec",
+      "title: Clean",
+      "created: 2026-12-25",
+      "---",
+      "Body text\n",
+    ].join("\n");
+
+    const emoji150 = "😀".repeat(150);
+    const emojiOk = setPageTitle(valid, emoji150);
+    expect(emojiOk.ok).toBe(true);
+    if (emojiOk.ok) {
+      const reparsed = parsePage(toBytes(emojiOk.value));
+      expect(reparsed.ok && reparsed.value.title).toBe(emoji150);
+    }
+
+    const nelTitle = setPageTitle(valid, "Line\u0085break");
+    expect(nelTitle.ok).toBe(false);
+    if (!nelTitle.ok) {
+      expect(nelTitle.error.code).toBe("INVALID_FIELD");
+      expect(nelTitle.error.field).toBe("title");
+    }
+
+    const surrogateTitle = setPageTitle(valid, "Bad \uD800");
+    expect(surrogateTitle.ok).toBe(false);
+    if (!surrogateTitle.ok) {
+      expect(surrogateTitle.error.code).toBe("INVALID_FIELD");
+      expect(surrogateTitle.error.field).toBe("title");
+      expect(surrogateTitle.error.message).toMatch(/surrogate/i);
+    }
+
+    const surrogateBody = replacePageBody(valid, "Bad \uDC00 body");
+    expect(surrogateBody.ok).toBe(false);
+    if (!surrogateBody.ok) {
+      expect(surrogateBody.error.code).toBe("INVALID_FIELD");
+      expect(surrogateBody.error.field).toBe("body");
+      expect(surrogateBody.error.message).toMatch(/surrogate/i);
+    }
+
+    const surrogateOld = replacePagePassage(valid, "Bad \uD800", "Good");
+    expect(surrogateOld.ok).toBe(false);
+    if (!surrogateOld.ok) {
+      expect(surrogateOld.error.code).toBe("INVALID_FIELD");
+      expect(surrogateOld.error.message).toMatch(/surrogate/i);
+    }
+
+    const surrogateNew = replacePagePassage(valid, "Body", "Bad \uDC00");
+    expect(surrogateNew.ok).toBe(false);
+    if (!surrogateNew.ok) {
+      expect(surrogateNew.error.code).toBe("INVALID_FIELD");
+      expect(surrogateNew.error.message).toMatch(/surrogate/i);
+    }
+
+    const surrogateSource = setPageTitle(`${valid}\uD800`, "Still clean");
+    expect(surrogateSource.ok).toBe(false);
+    if (!surrogateSource.ok) {
+      expect(surrogateSource.error.code).toBe("INVALID_UTF8");
+      expect(surrogateSource.error.message).toMatch(/surrogate/i);
+    }
   });
 });
