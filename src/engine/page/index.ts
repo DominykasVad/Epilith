@@ -1,4 +1,12 @@
+export { createPage } from "./create.js";
 export { generatePageId, isValidPageId } from "./id.js";
+export {
+  removePageTickets,
+  replacePageBody,
+  replacePagePassage,
+  setPageTickets,
+  setPageTitle,
+} from "./mutate.js";
 export { parsePage } from "./parse.js";
 export {
   type CreatePageInput,
