@@ -1,0 +1,80 @@
+name: CI (general)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-general-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  general:
+    name: General (workflows, files, secrets, links)
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Range of the change
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            from=$(git rev-parse HEAD^1)
+          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            from=$BEFORE
+          else
+            from=$(git rev-parse HEAD^)
+          fi
+          {
+            echo "FROM=$from"
+            echo "TO=$(git rev-parse HEAD)"
+          } >> "$GITHUB_ENV"
+
+      - name: Workflows (actionlint)
+        run: docker run --rm -v "$PWD":/repo -w /repo rhysd/actionlint:1.7.12 -color
+
+      - name: Whitespace errors and conflict markers
+        if: ${{ !cancelled() }}
+        run: git diff --check "$FROM" "$TO"
+
+      - name: No file larger than 5 MiB added or changed
+        if: ${{ !cancelled() }}
+        run: |
+          limit=$((5 * 1024 * 1024))
+          failed=0
+          while IFS= read -r -d '' path; do
+            size=$(git cat-file -s "$TO:$path")
+            if [ "$size" -gt "$limit" ]; then
+              echo "::error file=$path::$path is $size bytes; the limit is $limit (5 MiB)."
+              failed=1
+            fi
+          done < <(git diff --name-only --diff-filter=AM -z "$FROM" "$TO")
+          exit "$failed"
+
+      - name: Secrets (gitleaks)
+        if: ${{ !cancelled() }}
+        run: >-
+          docker run --rm -v "$PWD":/repo -w /repo
+          -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo
+          ghcr.io/gitleaks/gitleaks:v8.30.1
+          git --log-opts="$FROM..$TO" --redact --no-banner --verbose .
+
+      - name: Internal Markdown links (lychee, offline)
+        if: ${{ !cancelled() }}
+        run: |
+          git ls-files -z '*.md' | xargs -0 \
+            docker run --rm -v "$PWD":/input -w /input lycheeverse/lychee:0.24.2 \
+            --offline --include-fragments --no-progress
