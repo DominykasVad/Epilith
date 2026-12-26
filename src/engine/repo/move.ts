@@ -1,11 +1,9 @@
-import { unlink } from "node:fs/promises";
+import { rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   cleanupLeftoverTempFiles,
   ensureParentDirs,
   pruneCreatedDirs,
-  readExactFileBytes,
-  writeFileAtomically,
 } from "./fs-ops.js";
 import {
   commitAndRecover,
@@ -71,6 +69,12 @@ export async function movePageInRepo(
         return unchanged;
       }
 
+      // Re-check target availability after any outside commit so rename never overwrites a newly created file.
+      const stillAvailable = await checkTargetPathAvailable(ctx.root, newPath);
+      if (!stillAvailable.ok) {
+        return stillAvailable;
+      }
+
       const targetSegments = parsedTarget.value;
       const targetFullPath = join(ctx.root, "docs", ...targetSegments);
 
@@ -86,38 +90,14 @@ export async function movePageInRepo(
       }
 
       try {
-        await writeFileAtomically(
-          targetFullPath,
-          existing.bytes,
-          existing.mode,
-        );
+        await rename(existing.fullPath, targetFullPath);
       } catch (error) {
         await pruneCreatedDirs(createdDirs);
         const detail = error instanceof Error ? error.message : String(error);
         return repoErr(
           "IO_ERROR",
-          `Failed to write moved page to "${newPath}": ${detail}. "${existing.path}" was left untouched.`,
+          `Failed to move "${existing.path}" to "${newPath}": ${detail}.`,
           { path: newPath, paths: [existing.path, newPath] },
-        );
-      }
-
-      try {
-        await unlink(existing.fullPath);
-      } catch (error) {
-        const targetBytes = await readExactFileBytes(targetFullPath);
-        if (targetBytes?.equals(existing.bytes)) {
-          try {
-            await unlink(targetFullPath);
-          } catch {
-            // Best-effort cleanup.
-          }
-        }
-        await pruneCreatedDirs(createdDirs);
-        const detail = error instanceof Error ? error.message : String(error);
-        return repoErr(
-          "IO_ERROR",
-          `Failed to remove original file "${existing.path}" during move to "${newPath}": ${detail}.`,
-          { path: existing.path, paths: [existing.path, newPath] },
         );
       }
 

@@ -11,6 +11,7 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { pageVersion } from "../../../src/engine/page/index.js";
+import { writeNewFileAtomically } from "../../../src/engine/repo/fs-ops.js";
 import { openRepo } from "../../../src/engine/repo/index.js";
 import {
   createTestRepo,
@@ -23,6 +24,7 @@ const TS_LOADER = join(SCRIPTS_DIR, "ts-loader.mjs");
 const CONCURRENT_EDITS_SCRIPT = join(SCRIPTS_DIR, "concurrent-edits.ts");
 const CONCURRENT_CREATE_SCRIPT = join(SCRIPTS_DIR, "concurrent-create.ts");
 const CRASH_SAVE_SCRIPT = join(SCRIPTS_DIR, "crash-save.ts");
+const CRASH_MOVE_SCRIPT = join(SCRIPTS_DIR, "crash-move.ts");
 const WAIT_SIGN_SCRIPT = join(SCRIPTS_DIR, "wait-sign.mjs");
 
 function waitForFile(filePath: string): Promise<string> {
@@ -587,6 +589,123 @@ describe("crash recovery and multi-process concurrency", () => {
     expect(recentCommits).toEqual([
       `claude/planner <claude-planner@epilith.invalid> | change note ${seeded.value.page.id}: Crashable`,
       `Owner <owner@example.com> | change note ${seeded.value.page.id} outside Epilith: Crashable`,
+    ]);
+    expect(fx.git(["status", "--porcelain=v1"])).toBe("");
+  });
+
+  it("refuses to overwrite an existing file when creating via hard link", async () => {
+    const fx = trackFixture(createTestRepo({ initialCommit: true }));
+    const target = join(fx.repoDir, "docs", "existing.md");
+    writeFileSync(target, "original\n");
+
+    await expect(
+      writeNewFileAtomically(target, Buffer.from("replacement\n", "utf8")),
+    ).rejects.toMatchObject({ code: "EEXIST" });
+    expect(readFileSync(target, "utf8")).toBe("original\n");
+  });
+
+  it("recovers cleanly when movePage is SIGKILLed after renaming and before committing", async () => {
+    const fx = trackFixture(
+      createTestRepo({
+        initialCommit: true,
+        userName: "Owner",
+        userEmail: "owner@example.com",
+      }),
+    );
+    const opened = await openRepo(fx.repoDir, { gitEnv: fx.gitEnv });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+
+    const seeded = await opened.value.createPage(
+      {
+        type: "note",
+        title: "Crash Move",
+        created: "2026-12-25",
+        body: "move body\n",
+      },
+      { kind: "user" },
+    );
+    expect(seeded.ok).toBe(true);
+    if (!seeded.ok) return;
+
+    const oldRel = seeded.value.path;
+    const newRel = "docs/archive/crash-moved.md";
+    const headBeforeCrash = fx.git(["rev-parse", "HEAD"]).trim();
+    const armedFile = join(fx.baseDir, "crash-move-armed");
+    writeFileSync(armedFile, "1");
+
+    writeHook(
+      fx.repoDir,
+      "pre-commit",
+      [
+        "#!/bin/sh",
+        `if [ -f ${JSON.stringify(armedFile)} ] && [ -n "$EPILITH_CRASH_TARGET_PID" ]; then`,
+        `  rm -f ${JSON.stringify(armedFile)}`,
+        '  kill -9 "$EPILITH_CRASH_TARGET_PID"',
+        "  exit 1",
+        "fi",
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+
+    const worker = spawn(
+      process.execPath,
+      [
+        "--import",
+        TS_LOADER,
+        CRASH_MOVE_SCRIPT,
+        fx.repoDir,
+        fx.gitConfigGlobal,
+        seeded.value.page.id,
+        newRel,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+
+    const exitInfo = await new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+    }>((resolveExit) => {
+      worker.on("close", (code, signal) => resolveExit({ code, signal }));
+    });
+    expect(exitInfo.signal).toBe("SIGKILL");
+
+    unlinkSync(join(fx.repoDir, ".git", "hooks", "pre-commit"));
+
+    // HEAD did not move; only the renamed file exists on disk (no duplicate).
+    expect(fx.git(["rev-parse", "HEAD"]).trim()).toBe(headBeforeCrash);
+    expect(existsSync(join(fx.repoDir, oldRel))).toBe(false);
+    expect(existsSync(join(fx.repoDir, newRel))).toBe(true);
+
+    const readAfterCrash = await opened.value.readPage(seeded.value.page.id);
+    expect(readAfterCrash.ok).toBe(true);
+    if (!readAfterCrash.ok) return;
+    expect(readAfterCrash.value.path).toBe(newRel);
+
+    // Next save commits the crashed rename (removing oldRel, adding newRel) as an outside edit, then commits the new edit.
+    const nextSave = await opened.value.changePage(
+      seeded.value.page.id,
+      readAfterCrash.value.version,
+      { body: "move body\nafter recovery\n" },
+      { kind: "named", name: "claude/planner" },
+    );
+    expect(nextSave.ok && nextSave.value.changed).toBe(true);
+
+    const trackedUnderDocs = fx
+      .git(["ls-tree", "-r", "--name-only", "HEAD", "--", "docs"])
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    expect(trackedUnderDocs).toEqual([newRel]);
+
+    const recentCommits = fx
+      .git(["log", "-n", "2", "--format=%an <%ae> | %s"])
+      .trim()
+      .split("\n");
+    expect(recentCommits).toEqual([
+      `claude/planner <claude-planner@epilith.invalid> | change note ${seeded.value.page.id}: Crash Move`,
+      `Owner <owner@example.com> | change note ${seeded.value.page.id} outside Epilith: Crash Move`,
     ]);
     expect(fx.git(["status", "--porcelain=v1"])).toBe("");
   });

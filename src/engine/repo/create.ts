@@ -10,7 +10,7 @@ import {
   ensureParentDirs,
   isErrno,
   pruneCreatedDirs,
-  writeFileAtomically,
+  writeNewFileAtomically,
 } from "./fs-ops.js";
 import {
   assertRepoWritable,
@@ -233,9 +233,16 @@ export async function createPageInRepo(
       await cleanupLeftoverTempFiles(dirname(targetFullPath));
 
       try {
-        await writeFileAtomically(targetFullPath, pageBytes);
+        await writeNewFileAtomically(targetFullPath, pageBytes);
       } catch (error) {
         await pruneCreatedDirs(createdDirs);
+        if (isErrno(error, "EEXIST")) {
+          return repoErr(
+            "PATH_EXISTS",
+            `Target path "${targetRelPath}" already exists. Choose a different path.`,
+            { path: targetRelPath },
+          );
+        }
         const detail = error instanceof Error ? error.message : String(error);
         return repoErr(
           "IO_ERROR",
