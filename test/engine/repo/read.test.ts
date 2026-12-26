@@ -106,6 +106,24 @@ describe("openRepo", () => {
       expect(bare.error.code).toBe("BARE_REPO");
     }
   });
+
+  it("opens a repository whose folder name ends in a space", async () => {
+    const fx = trackFixture(
+      createTestRepo({
+        dirName: "planning trailing space ",
+        initialCommit: true,
+      }),
+    );
+
+    const opened = await openRepo(fx.repoDir, { gitEnv: fx.gitEnv });
+    expect(opened.ok).toBe(true);
+    if (opened.ok) {
+      expect(opened.value.root).toBe(realpathSync(fx.repoDir));
+      expect(opened.value.root.endsWith(" ")).toBe(true);
+      const listed = await opened.value.listPages();
+      expect(listed.ok).toBe(true);
+    }
+  });
 });
 
 describe("validateRepoPath and resolveSafeDocsPath", () => {

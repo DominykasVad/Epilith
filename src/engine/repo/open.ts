@@ -147,7 +147,9 @@ export async function openRepo(
     );
   }
 
-  const rawTopLevel = topResult.value.stdout.toString("utf8").trim();
+  const rawTopLevel = topResult.value.stdout
+    .toString("utf8")
+    .replace(/\r?\n$/, "");
   const root = await realpath(rawTopLevel);
   const gitDir = await realpath(resolve(repoPath, rawGitDir));
   const gitCommonDir = await realpath(resolve(repoPath, rawGitCommonDir));
