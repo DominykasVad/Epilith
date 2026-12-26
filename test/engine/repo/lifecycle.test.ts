@@ -367,4 +367,108 @@ describe("createPage, movePage, and deletePage", () => {
       expect(m.ok, `movePage should refuse ${badPath}`).toBe(false);
     }
   });
+
+  it("treats glob-like filenames (*.md and a[1].md) literally across create, change, move, delete, and failed commit rollback", async () => {
+    const fx = trackFixture(createTestRepo({ initialCommit: true }));
+    const noteDir = join(fx.repoDir, "docs", "note");
+    mkdirSync(noteDir, { recursive: true });
+
+    // Bystander file whose name matches BOTH "*.md" and "a[1].md" if treated as globs.
+    const bystanderRel = "docs/note/a1.md";
+    const bystanderFull = join(fx.repoDir, bystanderRel);
+    writeFileSync(bystanderFull, "v1-committed\n");
+    fx.git(["add", "--", bystanderRel]);
+    fx.git(["commit", "-m", "seed bystander"]);
+
+    // Give bystander both a staged change and an unstaged worktree change.
+    writeFileSync(bystanderFull, "v2-staged\n");
+    fx.git(["add", "--", bystanderRel]);
+    writeFileSync(bystanderFull, "v3-worktree\n");
+
+    const assertBystanderIntact = () => {
+      expect(fx.git(["status", "--porcelain=v1"])).toBe(`MM ${bystanderRel}\n`);
+      expect(fx.git(["show", `:${bystanderRel}`])).toBe("v2-staged\n");
+      expect(readFileSync(bystanderFull, "utf8")).toBe("v3-worktree\n");
+    };
+
+    const opened = await openRepo(fx.repoDir, { gitEnv: fx.gitEnv });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    const repo = opened.value;
+
+    // 1. Create docs/note/*.md
+    const createdStar = await repo.createPage(
+      {
+        type: "note",
+        title: "Star Page",
+        created: "2026-12-25",
+        path: "docs/note/*.md",
+        body: "star v1\n",
+      },
+      { kind: "user" },
+    );
+    expect(createdStar.ok).toBe(true);
+    if (!createdStar.ok) return;
+    assertBystanderIntact();
+
+    // 2. Change docs/note/*.md
+    const changedStar = await repo.changePage(
+      createdStar.value.page.id,
+      createdStar.value.page.version,
+      { body: "star v2\n" },
+      { kind: "user" },
+    );
+    expect(changedStar.ok && changedStar.value.changed).toBe(true);
+    if (!changedStar.ok || !changedStar.value.changed) return;
+    assertBystanderIntact();
+
+    // 3. Move docs/note/*.md -> docs/note/a[1].md
+    const movedBracket = await repo.movePage(
+      createdStar.value.page.id,
+      changedStar.value.page.version,
+      "docs/note/a[1].md",
+      { kind: "user" },
+    );
+    expect(movedBracket.ok).toBe(true);
+    if (!movedBracket.ok) return;
+    assertBystanderIntact();
+
+    // 4. Failed commit & rollback on docs/note/a[1].md AND creating docs/note/*.md
+    const hooksDir = join(fx.repoDir, ".git", "hooks");
+    mkdirSync(hooksDir, { recursive: true });
+    const hookPath = join(hooksDir, "pre-commit");
+    writeFileSync(hookPath, "#!/bin/sh\nexit 1\n");
+    chmodSync(hookPath, 0o755);
+
+    const failedChange = await repo.changePage(
+      createdStar.value.page.id,
+      movedBracket.value.page.version,
+      { body: "should rollback\n" },
+      { kind: "user" },
+    );
+    expect(failedChange.ok).toBe(false);
+    assertBystanderIntact();
+
+    const failedCreate = await repo.createPage(
+      {
+        type: "note",
+        title: "Fail Star",
+        created: "2026-12-25",
+        path: "docs/note/*.md",
+      },
+      { kind: "user" },
+    );
+    expect(failedCreate.ok).toBe(false);
+    assertBystanderIntact();
+
+    // Remove hook and delete docs/note/a[1].md
+    writeFileSync(hookPath, "#!/bin/sh\nexit 0\n");
+    const deletedBracket = await repo.deletePage(
+      createdStar.value.page.id,
+      movedBracket.value.page.version,
+      { kind: "user" },
+    );
+    expect(deletedBracket.ok).toBe(true);
+    assertBystanderIntact();
+  });
 });

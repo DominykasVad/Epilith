@@ -26,6 +26,8 @@ export function buildGitEnv(
 
   env.GIT_TERMINAL_PROMPT = "0";
   env.LC_ALL = "C";
+  env.GIT_LITERAL_PATHSPECS = "1";
+  env.GIT_OPTIONAL_LOCKS = "0";
 
   if (overrides !== undefined) {
     for (const [key, value] of Object.entries(overrides)) {

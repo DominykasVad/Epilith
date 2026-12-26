@@ -39,7 +39,9 @@ export function sanitizeGitEnvOverrides(
     if (
       !STRIPPED_SET.has(key) &&
       key !== "GIT_TERMINAL_PROMPT" &&
-      key !== "LC_ALL"
+      key !== "LC_ALL" &&
+      key !== "GIT_LITERAL_PATHSPECS" &&
+      key !== "GIT_OPTIONAL_LOCKS"
     ) {
       clean[key] = value;
     }

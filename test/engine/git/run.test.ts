@@ -64,7 +64,12 @@ describe("git runner", () => {
       GIT_COMMON_DIR: "/other/.git",
       GIT_OBJECT_DIRECTORY: "/other/.git/objects",
       GIT_PREFIX: "sub/",
+      GIT_GLOB_PATHSPECS: "1",
+      GIT_NOGLOB_PATHSPECS: "1",
+      GIT_ICASE_PATHSPECS: "1",
       GIT_TERMINAL_PROMPT: "1",
+      GIT_LITERAL_PATHSPECS: "0",
+      GIT_OPTIONAL_LOCKS: "1",
       LC_ALL: "lt_LT.UTF-8",
     };
 
@@ -77,6 +82,8 @@ describe("git runner", () => {
     }
     expect(env.GIT_TERMINAL_PROMPT).toBe("0");
     expect(env.LC_ALL).toBe("C");
+    expect(env.GIT_LITERAL_PATHSPECS).toBe("1");
+    expect(env.GIT_OPTIONAL_LOCKS).toBe("0");
     expect(env.GIT_AUTHOR_NAME).toBe("claude/planner");
   });
 

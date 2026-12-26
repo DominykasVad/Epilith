@@ -9,6 +9,9 @@ export const STRIPPED_GIT_ENV_VARS = [
   "GIT_COMMON_DIR",
   "GIT_OBJECT_DIRECTORY",
   "GIT_PREFIX",
+  "GIT_GLOB_PATHSPECS",
+  "GIT_NOGLOB_PATHSPECS",
+  "GIT_ICASE_PATHSPECS",
 ] as const;
 
 export interface GitRunOptions {
