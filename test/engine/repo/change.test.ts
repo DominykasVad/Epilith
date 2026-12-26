@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -333,6 +334,113 @@ describe("changePage", () => {
     // Verify Alice's exact text is preserved in HEAD~1.
     const aliceBlob = fx.git(["cat-file", "-p", `HEAD~1:${pageRel}`]);
     expect(aliceBlob).toBe(editedByUser);
+  });
+
+  it("includes the removal of a manually renamed page in the outside commit across change, move, and delete without touching other manual deletions", async () => {
+    for (const op of ["change", "move", "delete"] as const) {
+      const fx = trackFixture(
+        createTestRepo({
+          initialCommit: true,
+          userName: "Alice",
+          userEmail: "alice@example.com",
+        }),
+      );
+      mkdirSync(join(fx.repoDir, "docs", "note"), { recursive: true });
+      const oldRel = "docs/note/old-name.md";
+      const renamedRel = "docs/note/new-name.md";
+      const otherDeletedRel = "docs/note/other-deleted.md";
+
+      writeFileSync(
+        join(fx.repoDir, oldRel),
+        samplePageText({
+          id: "P888888",
+          title: "Renamed Page",
+          body: "Body.\n",
+        }),
+      );
+      writeFileSync(
+        join(fx.repoDir, otherDeletedRel),
+        samplePageText({
+          id: "P999999",
+          title: "Other Deleted",
+          body: "Gone.\n",
+        }),
+      );
+      fx.git(["add", "--", oldRel, otherDeletedRel]);
+      fx.git(["commit", "-m", "seed pages"]);
+
+      // User renames P888888 by hand and deletes P999999 by hand.
+      renameSync(join(fx.repoDir, oldRel), join(fx.repoDir, renamedRel));
+      unlinkSync(join(fx.repoDir, otherDeletedRel));
+
+      const opened = await openRepo(fx.repoDir, { gitEnv: fx.gitEnv });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      const repo = opened.value;
+
+      const read = await repo.readPage("P888888");
+      expect(read.ok).toBe(true);
+      if (!read.ok) return;
+      expect(read.value.path).toBe(renamedRel);
+
+      if (op === "change") {
+        const res = await repo.changePage(
+          "P888888",
+          read.value.version,
+          { body: "Body updated.\n" },
+          { kind: "named", name: "claude/planner" },
+        );
+        expect(res.ok && res.value.changed).toBe(true);
+      } else if (op === "move") {
+        const res = await repo.movePage(
+          "P888888",
+          read.value.version,
+          "docs/note/final-name.md",
+          { kind: "named", name: "claude/planner" },
+        );
+        expect(res.ok).toBe(true);
+      } else {
+        const res = await repo.deletePage("P888888", read.value.version, {
+          kind: "named",
+          name: "claude/planner",
+        });
+        expect(res.ok).toBe(true);
+      }
+
+      // HEAD must never contain the old path (no duplicate ID in HEAD).
+      const trackedUnderDocs = fx
+        .git(["ls-tree", "-r", "--name-only", "HEAD", "--", "docs"])
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+      expect(trackedUnderDocs).not.toContain(oldRel);
+      if (op === "change") {
+        expect(trackedUnderDocs).toContain(renamedRel);
+      } else if (op === "move") {
+        expect(trackedUnderDocs).not.toContain(renamedRel);
+        expect(trackedUnderDocs).toContain("docs/note/final-name.md");
+      } else {
+        expect(trackedUnderDocs).not.toContain(renamedRel);
+      }
+
+      // The outside commit (HEAD~1) must have removed oldRel and added renamedRel as the user.
+      const outsideAuthor = fx
+        .git(["show", "-s", "--format=%an <%ae> | %s", "HEAD~1"])
+        .trim();
+      expect(outsideAuthor).toBe(
+        "Alice <alice@example.com> | change note P888888 outside Epilith: Renamed Page",
+      );
+      const outsideFiles = fx
+        .git(["show", "--name-status", "--format=", "HEAD~1"])
+        .trim();
+      expect(outsideFiles).toContain(oldRel);
+      expect(outsideFiles).toContain(renamedRel);
+
+      // The other page deleted by hand must stay an uncommitted deletion.
+      expect(fx.git(["status", "--porcelain=v1"])).toBe(
+        ` D ${otherDeletedRel}\n`,
+      );
+    }
   });
 
   it("preserves unrelated staged/dirty files, preserves file permissions, and cleans leftover temp files", async () => {

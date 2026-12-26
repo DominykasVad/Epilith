@@ -6,7 +6,12 @@ import {
   runGit,
   runGitWithIndexLockRetry,
 } from "../git/index.js";
-import { isValidPageId, pageVersion } from "../page/index.js";
+import {
+  isValidPageId,
+  MAX_FILE_BYTES,
+  pageVersion,
+  parsePage,
+} from "../page/index.js";
 import {
   pathExists,
   pruneCreatedDirs,
@@ -638,6 +643,91 @@ export async function commitAndRecover(
   return { ok: false, error: baseError };
 }
 
+/**
+ * Finds tracked `*.md` paths under `docs/` that exist in HEAD, are missing on
+ * disk, and carry the same page ID in HEAD. Including their removals in the
+ * outside commit prevents manual renames from leaving duplicate IDs in git.
+ */
+async function findMissingTrackedSameIdPaths(
+  ctx: RepoContext,
+  pageId: string,
+  excludePath: string,
+): Promise<RepoResult<readonly string[]>> {
+  const diffRes = await runGit(
+    [
+      "diff",
+      "--no-renames",
+      "--name-only",
+      "--diff-filter=D",
+      "-z",
+      "HEAD",
+      "--",
+      "docs",
+    ],
+    {
+      cwd: ctx.root,
+      ...(ctx.gitEnv !== undefined ? { env: ctx.gitEnv } : {}),
+    },
+  );
+  if (!diffRes.ok) {
+    return repoErr("GIT_ERROR", diffRes.error.message);
+  }
+  if (diffRes.value.timedOut) {
+    return repoErr(
+      "GIT_TIMEOUT",
+      "Timed out checking deleted tracked pages under docs/.",
+    );
+  }
+  if (diffRes.value.exitCode !== 0) {
+    return repoErr(
+      "GIT_ERROR",
+      `Could not inspect deleted tracked pages under docs/: ${gitStderrText(diffRes.value)}.`,
+      { gitMessage: gitStderrText(diffRes.value) },
+    );
+  }
+
+  const deletedPaths = diffRes.value.stdout
+    .toString("utf8")
+    .split("\0")
+    .filter(
+      (candidate) =>
+        candidate.length > 0 &&
+        candidate !== excludePath &&
+        candidate.endsWith(".md"),
+    );
+
+  const matchingPaths: string[] = [];
+  for (const candidatePath of deletedPaths) {
+    // Check blob size in HEAD before reading bytes.
+    const sizeRes = await runGit(["cat-file", "-s", `HEAD:${candidatePath}`], {
+      cwd: ctx.root,
+      ...(ctx.gitEnv !== undefined ? { env: ctx.gitEnv } : {}),
+    });
+    if (!sizeRes.ok || sizeRes.value.timedOut || sizeRes.value.exitCode !== 0) {
+      continue;
+    }
+    const sizeBytes = Number(sizeRes.value.stdout.toString("utf8").trim());
+    if (!Number.isFinite(sizeBytes) || sizeBytes > MAX_FILE_BYTES) {
+      continue;
+    }
+
+    const blobRes = await runGit(["cat-file", "-p", `HEAD:${candidatePath}`], {
+      cwd: ctx.root,
+      ...(ctx.gitEnv !== undefined ? { env: ctx.gitEnv } : {}),
+    });
+    if (!blobRes.ok || blobRes.value.timedOut || blobRes.value.exitCode !== 0) {
+      continue;
+    }
+
+    const parsed = parsePage(blobRes.value.stdout);
+    if (parsed.ok && parsed.value.id === pageId) {
+      matchingPaths.push(candidatePath);
+    }
+  }
+
+  return repoOk(matchingPaths);
+}
+
 export async function commitOutsideEditIfNeeded(
   ctx: RepoContext,
   scanned: ScannedPage,
@@ -677,6 +767,29 @@ export async function commitOutsideEditIfNeeded(
   const isUntracked = statusText.startsWith("??");
   const headBefore = await getHeadSha(ctx);
 
+  let removedOldPaths: readonly string[] = [];
+  if (headBefore !== null) {
+    const inHeadRes = await runGit(["cat-file", "-e", `HEAD:${scanned.path}`], {
+      cwd: ctx.root,
+      ...(ctx.gitEnv !== undefined ? { env: ctx.gitEnv } : {}),
+    });
+    const trackedInHead =
+      inHeadRes.ok &&
+      !inHeadRes.value.timedOut &&
+      inHeadRes.value.exitCode === 0;
+    if (!trackedInHead) {
+      const missingSameId = await findMissingTrackedSameIdPaths(
+        ctx,
+        scanned.page.id,
+        scanned.path,
+      );
+      if (!missingSameId.ok) {
+        return missingSameId;
+      }
+      removedOldPaths = missingSameId.value;
+    }
+  }
+
   if (isUntracked) {
     const addRes = await runGitWithIndexLockRetry(
       ["add", "--", scanned.path],
@@ -704,10 +817,11 @@ export async function commitOutsideEditIfNeeded(
     }
   }
 
+  const commitPaths = [scanned.path, ...removedOldPaths];
   const outsideMessage = `change ${scanned.page.type} ${scanned.page.id} outside Epilith: ${scanned.page.title}`;
   // Outside edits are always committed as the user (never as an agent).
   const commitRes = await runGitWithIndexLockRetry(
-    ["commit", "--only", "--cleanup=verbatim", "-F", "-", "--", scanned.path],
+    ["commit", "--only", "--cleanup=verbatim", "-F", "-", "--", ...commitPaths],
     {
       cwd: ctx.root,
       timeoutMs: ctx.commitTimeoutMs,
@@ -726,7 +840,7 @@ export async function commitOutsideEditIfNeeded(
         ? "GIT_INDEX_LOCKED"
         : "GIT_ERROR",
       commitRes.error.message,
-      { path: scanned.path },
+      { path: scanned.path, paths: commitPaths },
     );
   }
 
@@ -734,9 +848,16 @@ export async function commitOutsideEditIfNeeded(
     return repoOk(undefined);
   }
 
-  const verified = await verifyCommittedState(ctx, headBefore, outsideMessage, [
+  const expectedAfter = [
     { path: scanned.path, after: scanned.bytes },
-  ]);
+    ...removedOldPaths.map((oldPath) => ({ path: oldPath, after: null })),
+  ];
+  const verified = await verifyCommittedState(
+    ctx,
+    headBefore,
+    outsideMessage,
+    expectedAfter,
+  );
   if (verified !== null) {
     return repoOk(undefined);
   }
@@ -744,15 +865,18 @@ export async function commitOutsideEditIfNeeded(
   if (isUntracked) {
     const rbErr = await restoreIndexEntryToHead(ctx, scanned.path, false);
     if (rbErr !== null) {
-      const baseErr = buildCommitFailureError(ctx, commitRes.value, [
+      const baseErr = buildCommitFailureError(
+        ctx,
+        commitRes.value,
+        commitPaths,
         scanned.path,
-      ]);
+      );
       return repoErr(
         "ROLLBACK_FAILED",
         `${baseErr.message} Additionally, restoring git index for "${scanned.path}" failed: ${rbErr}.`,
         {
           path: scanned.path,
-          paths: [scanned.path],
+          paths: commitPaths,
           ...(baseErr.gitMessage !== undefined
             ? { gitMessage: baseErr.gitMessage }
             : {}),
@@ -763,6 +887,11 @@ export async function commitOutsideEditIfNeeded(
 
   return {
     ok: false,
-    error: buildCommitFailureError(ctx, commitRes.value, [scanned.path]),
+    error: buildCommitFailureError(
+      ctx,
+      commitRes.value,
+      commitPaths,
+      scanned.path,
+    ),
   };
 }
