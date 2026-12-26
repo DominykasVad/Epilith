@@ -13,6 +13,7 @@ import {
   loadExistingPageForWrite,
   type RepoContext,
   validateExistingPageWriteArgs,
+  verifyFileUnchangedOnDisk,
 } from "./git-commit.js";
 import { withRepoLock } from "./lock.js";
 import { checkTargetPathAvailable, validateRepoPath } from "./path.js";
@@ -63,6 +64,11 @@ export async function movePageInRepo(
       const outsideCommitted = await commitOutsideEditIfNeeded(ctx, existing);
       if (!outsideCommitted.ok) {
         return outsideCommitted;
+      }
+
+      const unchanged = await verifyFileUnchangedOnDisk(existing, "moving");
+      if (!unchanged.ok) {
+        return unchanged;
       }
 
       const targetSegments = parsedTarget.value;

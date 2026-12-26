@@ -5,18 +5,48 @@ import {
   mkdirSync,
   readFileSync,
   unlinkSync,
+  watch,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { pageVersion } from "../../../src/engine/page/index.js";
 import { openRepo } from "../../../src/engine/repo/index.js";
-import { createTestRepo, type TestRepoFixture } from "./helpers.js";
+import {
+  createTestRepo,
+  samplePageText,
+  type TestRepoFixture,
+} from "./helpers.js";
 
 const SCRIPTS_DIR = resolve("test/engine/repo/scripts");
 const TS_LOADER = join(SCRIPTS_DIR, "ts-loader.mjs");
 const CONCURRENT_EDITS_SCRIPT = join(SCRIPTS_DIR, "concurrent-edits.ts");
 const CONCURRENT_CREATE_SCRIPT = join(SCRIPTS_DIR, "concurrent-create.ts");
 const CRASH_SAVE_SCRIPT = join(SCRIPTS_DIR, "crash-save.ts");
+const WAIT_SIGN_SCRIPT = join(SCRIPTS_DIR, "wait-sign.mjs");
+
+function waitForFile(filePath: string): Promise<string> {
+  if (existsSync(filePath)) {
+    return Promise.resolve(readFileSync(filePath, "utf8"));
+  }
+  const dir = dirname(filePath);
+  const name = basename(filePath);
+  return new Promise((resolveFile) => {
+    const watcher = watch(dir, (_event, changedName) => {
+      if (
+        (changedName === null || changedName === name) &&
+        existsSync(filePath)
+      ) {
+        watcher.close();
+        resolveFile(readFileSync(filePath, "utf8"));
+      }
+    });
+    if (existsSync(filePath)) {
+      watcher.close();
+      resolveFile(readFileSync(filePath, "utf8"));
+    }
+  });
+}
 
 const fixtures: TestRepoFixture[] = [];
 
@@ -222,7 +252,129 @@ describe("commit failure recovery", () => {
       { kind: "user" },
     );
     expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.message).toContain(seeded.value.path);
+      expect(res.error.message).toMatch(/not restored/i);
+      expect(res.error.message).toMatch(/still contains/i);
+    }
     expect(readFileSync(pageFull, "utf8")).toBe("external edit\n");
+  });
+
+  it("refuses with CONFLICT and preserves both edits when the page is edited while an outside-edit signature is pending (change, move, delete)", async () => {
+    for (const op of ["change", "move", "delete"] as const) {
+      const fx = trackFixture(
+        createTestRepo({
+          initialCommit: true,
+          userName: "Owner",
+          userEmail: "owner@example.com",
+        }),
+      );
+      const gpgWrapper = join(fx.baseDir, "gpg-wait.sh");
+      writeFileSync(
+        gpgWrapper,
+        `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(WAIT_SIGN_SCRIPT)} "$@"\n`,
+      );
+      chmodSync(gpgWrapper, 0o755);
+
+      const pageRel = "docs/note/pending.md";
+      const pageFull = join(fx.repoDir, pageRel);
+      mkdirSync(dirname(pageFull), { recursive: true });
+      writeFileSync(
+        pageFull,
+        samplePageText({
+          id: "P777777",
+          title: "Pending",
+          body: "initial\n",
+        }),
+      );
+      fx.git(["add", "--", pageRel]);
+      fx.git(["commit", "-m", "seed pending"]);
+
+      // Turn on scripted signing for subsequent commits.
+      fx.git(["config", "commit.gpgsign", "true"]);
+      fx.git(["config", "gpg.program", gpgWrapper]);
+
+      // First uncommitted outside edit by the user.
+      const firstEditText = samplePageText({
+        id: "P777777",
+        title: "Pending",
+        body: "first user edit\n",
+      });
+      writeFileSync(pageFull, firstEditText);
+
+      const readyFile = join(fx.baseDir, `signer-ready-${op}.pid`);
+      const opened = await openRepo(fx.repoDir, {
+        gitEnv: {
+          ...fx.gitEnv,
+          EPILITH_SIGN_READY_FILE: readyFile,
+        },
+        commitTimeoutMs: 10_000,
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      const repo = opened.value;
+
+      const read = await repo.readPage("P777777");
+      expect(read.ok).toBe(true);
+      if (!read.ok) return;
+
+      // Start the operation; it will pause inside git commit signing the outside edit.
+      const pendingOp =
+        op === "change"
+          ? repo.changePage(
+              "P777777",
+              read.value.version,
+              { body: "agent overwrite\n" },
+              { kind: "named", name: "claude/planner" },
+            )
+          : op === "move"
+            ? repo.movePage(
+                "P777777",
+                read.value.version,
+                "docs/note/moved-pending.md",
+                { kind: "named", name: "claude/planner" },
+              )
+            : repo.deletePage("P777777", read.value.version, {
+                kind: "named",
+                name: "claude/planner",
+              });
+
+      const pidText = await waitForFile(readyFile);
+      const signerPid = Number(pidText.trim());
+
+      // While signing approval is pending, the user makes a second edit.
+      const secondEditText = samplePageText({
+        id: "P777777",
+        title: "Pending",
+        body: "second user edit during signing\n",
+      });
+      writeFileSync(pageFull, secondEditText);
+
+      // Approve the signature so the outside commit finishes.
+      process.kill(signerPid, "SIGUSR1");
+
+      const result = await pendingOp;
+      expect(result.ok, `${op} should refuse with CONFLICT`).toBe(false);
+      if (!result.ok) {
+        expect(result.error.code).toBe("CONFLICT");
+        expect(result.error.currentText).toBe(secondEditText);
+        expect(result.error.currentVersion).toBe(
+          pageVersion(Buffer.from(secondEditText, "utf8")),
+        );
+      }
+
+      // Second edit must remain intact on disk; move target must not exist.
+      expect(readFileSync(pageFull, "utf8")).toBe(secondEditText);
+      expect(existsSync(join(fx.repoDir, "docs/note/moved-pending.md"))).toBe(
+        false,
+      );
+
+      // The outside commit with the first edit stays in git history.
+      expect(fx.git(["log", "-1", "--format=%s"]).trim()).toBe(
+        "change note P777777 outside Epilith: Pending",
+      );
+      expect(fx.git(["cat-file", "-p", `HEAD:${pageRel}`])).toBe(firstEditText);
+    }
   });
 
   it("rolls back cleanly and includes a signing hint when gpg signing fails or hangs", async () => {

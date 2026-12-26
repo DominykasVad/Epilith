@@ -6,7 +6,7 @@ import {
   runGit,
   runGitWithIndexLockRetry,
 } from "../git/index.js";
-import { isValidPageId } from "../page/index.js";
+import { isValidPageId, pageVersion } from "../page/index.js";
 import {
   pathExists,
   pruneCreatedDirs,
@@ -19,6 +19,7 @@ import { validateWriter, type Writer, writerAuthorEnv } from "./writer.js";
 
 const SIGNING_ERROR_PATTERN =
   /gpg|sign|ssh-keygen|pinentry|passphrase|secret key/i;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export interface RepoContext {
   readonly root: string;
@@ -190,6 +191,53 @@ export async function loadExistingPageForWrite(
   return repoOk(existing);
 }
 
+/**
+ * Re-reads the page file directly before replacing, moving, or deleting it so
+ * edits made while an outside commit (or signing approval) was running are
+ * never overwritten or lost.
+ */
+export async function verifyFileUnchangedOnDisk(
+  existing: ScannedPage,
+  action: "saving" | "moving" | "deleting",
+): Promise<RepoResult<void>> {
+  const currentBytes = await readExactFileBytes(existing.fullPath);
+  if (currentBytes === null) {
+    return repoErr(
+      "CONFLICT",
+      `Page "${existing.page.id}" at "${existing.path}" was removed or replaced before ${action} could complete. Re-read the repository state and try again.`,
+      {
+        id: existing.page.id,
+        path: existing.path,
+        currentText: null,
+        currentVersion: null,
+        currentPath: null,
+      },
+    );
+  }
+
+  if (!currentBytes.equals(existing.bytes)) {
+    let currentText: string | null = null;
+    try {
+      currentText = utf8Decoder.decode(currentBytes);
+    } catch {
+      currentText = null;
+    }
+    return repoErr(
+      "CONFLICT",
+      `Page "${existing.page.id}" at "${existing.path}" changed on disk before ${action} could complete. Re-read the latest version and try again.`,
+      {
+        id: existing.page.id,
+        path: existing.path,
+        currentText,
+        currentVersion: pageVersion(currentBytes),
+        currentPath: existing.path,
+      },
+    );
+  }
+
+  return repoOk(undefined);
+}
+
 export async function getHeadSha(ctx: RepoContext): Promise<string | null> {
   const res = await runGit(["rev-parse", "--verify", "HEAD"], {
     cwd: ctx.root,
@@ -349,14 +397,20 @@ export async function restoreIndexEntryToHead(
   return null;
 }
 
+interface RollbackOutcome {
+  readonly problems: readonly string[];
+  readonly skippedRestorePaths: readonly string[];
+}
+
 async function rollbackFilesAndIndex(
   ctx: RepoContext,
   files: readonly CommitFileSpec[],
   headBefore: string | null,
   createdDirs: readonly string[],
   restoreIndex: boolean,
-): Promise<string[]> {
+): Promise<RollbackOutcome> {
   const problems: string[] = [];
+  const skippedRestorePaths: string[] = [];
 
   for (const file of files) {
     if (file.before !== null && file.after !== null) {
@@ -373,6 +427,8 @@ async function rollbackFilesAndIndex(
           const detail = error instanceof Error ? error.message : String(error);
           problems.push(`could not restore "${file.path}" on disk: ${detail}`);
         }
+      } else {
+        skippedRestorePaths.push(file.path);
       }
     } else if (file.before === null && file.after !== null) {
       // Created file: remove only if it still has the bytes we wrote.
@@ -384,6 +440,8 @@ async function rollbackFilesAndIndex(
           const detail = error instanceof Error ? error.message : String(error);
           problems.push(`could not remove "${file.path}": ${detail}`);
         }
+      } else if (currentBytes !== null) {
+        skippedRestorePaths.push(file.path);
       }
     } else if (file.before !== null && file.after === null) {
       // Deleted or moved-away file: restore only if absent on disk.
@@ -398,6 +456,8 @@ async function rollbackFilesAndIndex(
           const detail = error instanceof Error ? error.message : String(error);
           problems.push(`could not restore "${file.path}": ${detail}`);
         }
+      } else {
+        skippedRestorePaths.push(file.path);
       }
     }
   }
@@ -422,7 +482,7 @@ async function rollbackFilesAndIndex(
     }
   }
 
-  return problems;
+  return { problems, skippedRestorePaths };
 }
 
 export async function commitAndRecover(
@@ -526,7 +586,7 @@ export async function commitAndRecover(
     return repoOk(verifiedSha);
   }
 
-  const rollbackProblems = await rollbackFilesAndIndex(
+  const rollback = await rollbackFilesAndIndex(
     ctx,
     files,
     headBefore,
@@ -546,10 +606,15 @@ export async function commitAndRecover(
       }
     : buildCommitFailureError(ctx, commitRes.value, affectedPaths, pathField);
 
-  if (rollbackProblems.length > 0) {
+  const skippedNotice =
+    rollback.skippedRestorePaths.length > 0
+      ? ` ${rollback.skippedRestorePaths.map((p) => `"${p}"`).join(", ")} changed on disk meanwhile, so it was not restored and still contains the change.`
+      : "";
+
+  if (rollback.problems.length > 0) {
     return repoErr(
       "ROLLBACK_FAILED",
-      `${baseError.message} Rollback also failed for ${affectedPaths.map((p) => `"${p}"`).join(", ")}: ${rollbackProblems.join("; ")}.`,
+      `${baseError.message}${skippedNotice} Rollback also failed for ${affectedPaths.map((p) => `"${p}"`).join(", ")}: ${rollback.problems.join("; ")}.`,
       {
         ...(pathField !== undefined ? { path: pathField } : {}),
         paths: affectedPaths,
@@ -558,6 +623,16 @@ export async function commitAndRecover(
           : {}),
       },
     );
+  }
+
+  if (skippedNotice.length > 0) {
+    return {
+      ok: false,
+      error: {
+        ...baseError,
+        message: `${baseError.message}${skippedNotice}`,
+      },
+    };
   }
 
   return { ok: false, error: baseError };

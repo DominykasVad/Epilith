@@ -7,6 +7,7 @@ import {
   loadExistingPageForWrite,
   type RepoContext,
   validateExistingPageWriteArgs,
+  verifyFileUnchangedOnDisk,
 } from "./git-commit.js";
 import { withRepoLock } from "./lock.js";
 import {
@@ -45,6 +46,11 @@ export async function deletePageInRepo(
       const outsideCommitted = await commitOutsideEditIfNeeded(ctx, existing);
       if (!outsideCommitted.ok) {
         return outsideCommitted;
+      }
+
+      const unchanged = await verifyFileUnchangedOnDisk(existing, "deleting");
+      if (!unchanged.ok) {
+        return unchanged;
       }
 
       await cleanupLeftoverTempFiles(dirname(existing.fullPath));
