@@ -22,6 +22,11 @@ process.once("SIGUSR1", () => {
   clearInterval(keepAlive);
   emitSignatureAndExit();
 });
+process.once("SIGUSR2", () => {
+  clearInterval(keepAlive);
+  process.stderr.write("gpg: signing failed: approval rejected\n");
+  process.exit(1);
+});
 
 const tmpFile = `${readyFile}.${process.pid}.tmp`;
 writeFileSync(tmpFile, `${process.pid}\n`);

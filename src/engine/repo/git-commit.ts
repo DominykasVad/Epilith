@@ -1,4 +1,4 @@
-import { unlink } from "node:fs/promises";
+import { rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type GitRunResult,
@@ -13,6 +13,7 @@ import {
   parsePage,
 } from "../page/index.js";
 import {
+  entryExists,
   pathExists,
   pruneCreatedDirs,
   readExactFileBytes,
@@ -55,6 +56,8 @@ export interface CommitAndRecoverOptions {
   readonly writer: Writer;
   readonly createdDirs?: readonly string[];
   readonly primaryPath?: string;
+  /** True when `files` is a `[from, to]` single-rename move pair. */
+  readonly isMove?: boolean;
 }
 
 export async function assertRepoWritable(
@@ -356,8 +359,10 @@ export async function restoreIndexEntryToHead(
   headExisted: boolean,
 ): Promise<string | null> {
   if (!headExisted) {
+    // -f with --cached only updates the index (never the file on disk), even if
+    // the working-tree file changed after `git add`.
     const rmRes = await runGitWithIndexLockRetry(
-      ["rm", "--cached", "--quiet", "--ignore-unmatch", "--", relPath],
+      ["rm", "--cached", "-f", "--quiet", "--ignore-unmatch", "--", relPath],
       {
         cwd: ctx.root,
         ...(ctx.gitEnv !== undefined ? { env: ctx.gitEnv } : {}),
@@ -403,8 +408,68 @@ export async function restoreIndexEntryToHead(
 }
 
 interface RollbackOutcome {
-  readonly problems: readonly string[];
-  readonly skippedRestorePaths: readonly string[];
+  readonly problems: string[];
+  readonly notices: string[];
+}
+
+async function rollbackMoveFiles(
+  from: CommitFileSpec,
+  to: CommitFileSpec,
+  problems: string[],
+  notices: string[],
+): Promise<void> {
+  const oldExists = await entryExists(from.fullPath);
+  const newExists = await entryExists(to.fullPath);
+
+  if (!oldExists && newExists) {
+    const newBytes = await readExactFileBytes(to.fullPath);
+    const wasEdited =
+      to.after !== null &&
+      (newBytes === null || !newBytes.equals(Buffer.from(to.after)));
+    try {
+      await rename(to.fullPath, from.fullPath);
+      if (wasEdited) {
+        notices.push(
+          `"${to.path}" changed on disk while the move was pending, so it was renamed back to "${from.path}" with your edit preserved as an uncommitted change.`,
+        );
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      problems.push(
+        `could not rename "${to.path}" back to "${from.path}": ${detail}`,
+      );
+    }
+    return;
+  }
+
+  if (oldExists && newExists) {
+    notices.push(
+      `Could not move "${to.path}" back to "${from.path}" because "${from.path}" already exists; both files were left untouched.`,
+    );
+    return;
+  }
+
+  if (oldExists && !newExists) {
+    notices.push(
+      `"${to.path}" is gone and "${from.path}" already exists, so neither file was changed.`,
+    );
+    return;
+  }
+
+  // Neither path exists: restore the original content to the old path.
+  if (from.before !== null) {
+    try {
+      await writeFileAtomically(from.fullPath, from.before, from.beforeMode);
+      notices.push(
+        `"${to.path}" disappeared before rollback, so "${from.path}" was restored from the previous version.`,
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      problems.push(
+        `could not restore "${from.path}" after "${to.path}" disappeared: ${detail}`,
+      );
+    }
+  }
 }
 
 async function rollbackFilesAndIndex(
@@ -413,56 +478,79 @@ async function rollbackFilesAndIndex(
   headBefore: string | null,
   createdDirs: readonly string[],
   restoreIndex: boolean,
+  isMove: boolean,
 ): Promise<RollbackOutcome> {
   const problems: string[] = [];
-  const skippedRestorePaths: string[] = [];
+  const notices: string[] = [];
 
-  for (const file of files) {
-    if (file.before !== null && file.after !== null) {
-      // Modified file: restore old bytes only if the file still has the bytes we wrote.
-      const currentBytes = await readExactFileBytes(file.fullPath);
-      if (currentBytes?.equals(Buffer.from(file.after))) {
-        try {
-          await writeFileAtomically(
-            file.fullPath,
-            file.before,
-            file.beforeMode,
+  const moveFrom = isMove ? files[0] : undefined;
+  const moveTo = isMove ? files[1] : undefined;
+  if (
+    isMove &&
+    files.length === 2 &&
+    moveFrom !== undefined &&
+    moveTo !== undefined
+  ) {
+    await rollbackMoveFiles(moveFrom, moveTo, problems, notices);
+  } else {
+    for (const file of files) {
+      if (file.before !== null && file.after !== null) {
+        // Modified file: restore old bytes only if the file still has the bytes we wrote.
+        const currentBytes = await readExactFileBytes(file.fullPath);
+        if (currentBytes?.equals(Buffer.from(file.after))) {
+          try {
+            await writeFileAtomically(
+              file.fullPath,
+              file.before,
+              file.beforeMode,
+            );
+          } catch (error) {
+            const detail =
+              error instanceof Error ? error.message : String(error);
+            problems.push(
+              `could not restore "${file.path}" on disk: ${detail}`,
+            );
+          }
+        } else {
+          notices.push(
+            `"${file.path}" changed on disk meanwhile, so it was not restored and still contains the change.`,
           );
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          problems.push(`could not restore "${file.path}" on disk: ${detail}`);
         }
-      } else {
-        skippedRestorePaths.push(file.path);
-      }
-    } else if (file.before === null && file.after !== null) {
-      // Created file: remove only if it still has the bytes we wrote.
-      const currentBytes = await readExactFileBytes(file.fullPath);
-      if (currentBytes?.equals(Buffer.from(file.after))) {
-        try {
-          await unlink(file.fullPath);
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          problems.push(`could not remove "${file.path}": ${detail}`);
-        }
-      } else if (currentBytes !== null) {
-        skippedRestorePaths.push(file.path);
-      }
-    } else if (file.before !== null && file.after === null) {
-      // Deleted or moved-away file: restore only if absent on disk.
-      if (!(await pathExists(file.fullPath))) {
-        try {
-          await writeFileAtomically(
-            file.fullPath,
-            file.before,
-            file.beforeMode,
+      } else if (file.before === null && file.after !== null) {
+        // Created file: remove only if it still has the bytes we wrote.
+        const currentBytes = await readExactFileBytes(file.fullPath);
+        if (currentBytes?.equals(Buffer.from(file.after))) {
+          try {
+            await unlink(file.fullPath);
+          } catch (error) {
+            const detail =
+              error instanceof Error ? error.message : String(error);
+            problems.push(`could not remove "${file.path}": ${detail}`);
+          }
+        } else if (await entryExists(file.fullPath)) {
+          notices.push(
+            `"${file.path}" changed on disk meanwhile, so it was not removed and still contains the change.`,
           );
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          problems.push(`could not restore "${file.path}": ${detail}`);
         }
-      } else {
-        skippedRestorePaths.push(file.path);
+      } else if (file.before !== null && file.after === null) {
+        // Deleted file: restore only if absent on disk.
+        if (!(await entryExists(file.fullPath))) {
+          try {
+            await writeFileAtomically(
+              file.fullPath,
+              file.before,
+              file.beforeMode,
+            );
+          } catch (error) {
+            const detail =
+              error instanceof Error ? error.message : String(error);
+            problems.push(`could not restore "${file.path}": ${detail}`);
+          }
+        } else {
+          notices.push(
+            `"${file.path}" appeared on disk meanwhile, so it was not restored and still contains the change.`,
+          );
+        }
       }
     }
   }
@@ -487,14 +575,57 @@ async function rollbackFilesAndIndex(
     }
   }
 
-  return { problems, skippedRestorePaths };
+  return { problems, notices };
+}
+
+function finalizeRollbackError(
+  baseError: RepoError,
+  affectedPaths: readonly string[],
+  pathField: string | undefined,
+  rollback: RollbackOutcome,
+): RepoResult<never> {
+  const noticeSuffix =
+    rollback.notices.length > 0 ? ` ${rollback.notices.join(" ")}` : "";
+
+  if (rollback.problems.length > 0) {
+    return repoErr(
+      "ROLLBACK_FAILED",
+      `${baseError.message}${noticeSuffix} Rollback also failed for ${affectedPaths.map((p) => `"${p}"`).join(", ")}: ${rollback.problems.join("; ")}.`,
+      {
+        ...(pathField !== undefined ? { path: pathField } : {}),
+        paths: affectedPaths,
+        ...(baseError.gitMessage !== undefined
+          ? { gitMessage: baseError.gitMessage }
+          : {}),
+      },
+    );
+  }
+
+  if (noticeSuffix.length > 0) {
+    return {
+      ok: false,
+      error: {
+        ...baseError,
+        message: `${baseError.message}${noticeSuffix}`,
+      },
+    };
+  }
+
+  return { ok: false, error: baseError };
 }
 
 export async function commitAndRecover(
   ctx: RepoContext,
   options: CommitAndRecoverOptions,
 ): Promise<RepoResult<string>> {
-  const { files, message, writer, createdDirs = [], primaryPath } = options;
+  const {
+    files,
+    message,
+    writer,
+    createdDirs = [],
+    primaryPath,
+    isMove = false,
+  } = options;
   const affectedPaths = files.map((file) => file.path);
   const pathField = primaryPath ?? affectedPaths[0];
   const headBefore = await getHeadSha(ctx);
@@ -515,31 +646,50 @@ export async function commitAndRecover(
     );
 
     if (!addRes.ok || addRes.value.timedOut || addRes.value.exitCode !== 0) {
+      const rollback = await rollbackFilesAndIndex(
+        ctx,
+        files,
+        headBefore,
+        createdDirs,
+        false,
+        isMove,
+      );
       for (const alreadyStaged of stagedNewPaths) {
-        await restoreIndexEntryToHead(ctx, alreadyStaged, false);
+        const unstageErr = await restoreIndexEntryToHead(
+          ctx,
+          alreadyStaged,
+          false,
+        );
+        if (unstageErr !== null) {
+          rollback.problems.push(
+            `could not unstage "${alreadyStaged}": ${unstageErr}`,
+          );
+        }
       }
-      await rollbackFilesAndIndex(ctx, files, headBefore, createdDirs, false);
 
-      if (!addRes.ok) {
-        return repoErr(
-          addRes.error.code === "GIT_INDEX_LOCKED"
-            ? "GIT_INDEX_LOCKED"
-            : "GIT_ERROR",
-          addRes.error.message,
-          {
+      const baseError: RepoError = !addRes.ok
+        ? {
+            code:
+              addRes.error.code === "GIT_INDEX_LOCKED"
+                ? "GIT_INDEX_LOCKED"
+                : "GIT_ERROR",
+            message: addRes.error.message,
             ...(pathField !== undefined ? { path: pathField } : {}),
             paths: affectedPaths,
-          },
-        );
-      }
-      return repoErr(
-        addRes.value.timedOut ? "GIT_TIMEOUT" : "COMMIT_FAILED",
-        `Could not stage "${file.path}": ${gitStderrText(addRes.value)}.`,
-        {
-          ...(pathField !== undefined ? { path: pathField } : {}),
-          paths: affectedPaths,
-          gitMessage: gitStderrText(addRes.value),
-        },
+          }
+        : {
+            code: addRes.value.timedOut ? "GIT_TIMEOUT" : "COMMIT_FAILED",
+            message: `Could not stage "${file.path}": ${gitStderrText(addRes.value)}.`,
+            ...(pathField !== undefined ? { path: pathField } : {}),
+            paths: affectedPaths,
+            gitMessage: gitStderrText(addRes.value),
+          };
+
+      return finalizeRollbackError(
+        baseError,
+        affectedPaths,
+        pathField,
+        rollback,
       );
     }
     stagedNewPaths.push(file.path);
@@ -597,6 +747,7 @@ export async function commitAndRecover(
     headBefore,
     createdDirs,
     true,
+    isMove,
   );
 
   const baseError: RepoError = !commitRes.ok
@@ -611,36 +762,7 @@ export async function commitAndRecover(
       }
     : buildCommitFailureError(ctx, commitRes.value, affectedPaths, pathField);
 
-  const skippedNotice =
-    rollback.skippedRestorePaths.length > 0
-      ? ` ${rollback.skippedRestorePaths.map((p) => `"${p}"`).join(", ")} changed on disk meanwhile, so it was not restored and still contains the change.`
-      : "";
-
-  if (rollback.problems.length > 0) {
-    return repoErr(
-      "ROLLBACK_FAILED",
-      `${baseError.message}${skippedNotice} Rollback also failed for ${affectedPaths.map((p) => `"${p}"`).join(", ")}: ${rollback.problems.join("; ")}.`,
-      {
-        ...(pathField !== undefined ? { path: pathField } : {}),
-        paths: affectedPaths,
-        ...(baseError.gitMessage !== undefined
-          ? { gitMessage: baseError.gitMessage }
-          : {}),
-      },
-    );
-  }
-
-  if (skippedNotice.length > 0) {
-    return {
-      ok: false,
-      error: {
-        ...baseError,
-        message: `${baseError.message}${skippedNotice}`,
-      },
-    };
-  }
-
-  return { ok: false, error: baseError };
+  return finalizeRollbackError(baseError, affectedPaths, pathField, rollback);
 }
 
 /**

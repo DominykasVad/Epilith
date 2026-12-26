@@ -122,6 +122,7 @@ export async function movePageInRepo(
         writer: validWriter.value,
         createdDirs,
         primaryPath: newPath,
+        isMove: true,
       });
       if (!committed.ok) {
         return committed;

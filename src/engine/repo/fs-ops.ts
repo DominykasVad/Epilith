@@ -37,6 +37,16 @@ export async function pathExists(filePath: string): Promise<boolean> {
   }
 }
 
+/** Returns true if anything exists at filePath, including a dangling symlink. */
+export async function entryExists(filePath: string): Promise<boolean> {
+  try {
+    await lstat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function cleanupLeftoverTempFiles(
   dirFullPath: string,
 ): Promise<void> {

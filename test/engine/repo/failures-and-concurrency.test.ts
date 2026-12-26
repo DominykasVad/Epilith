@@ -379,6 +379,174 @@ describe("commit failure recovery", () => {
     }
   });
 
+  it("undoes a failed move with one rename when the moved file was edited while signing, leaving no duplicate or staged entry", async () => {
+    const fx = trackFixture(
+      createTestRepo({
+        initialCommit: true,
+        userName: "Owner",
+        userEmail: "owner@example.com",
+      }),
+    );
+    const gpgWrapper = join(fx.baseDir, "gpg-wait-move.sh");
+    writeFileSync(
+      gpgWrapper,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(WAIT_SIGN_SCRIPT)} "$@"\n`,
+    );
+    chmodSync(gpgWrapper, 0o755);
+
+    const oldRel = "docs/note/a.md";
+    const newRel = "docs/note/b.md";
+    const oldFull = join(fx.repoDir, oldRel);
+    const newFull = join(fx.repoDir, newRel);
+    mkdirSync(dirname(oldFull), { recursive: true });
+    writeFileSync(
+      oldFull,
+      samplePageText({ id: "P101010", title: "Move Rollback", body: "v1\n" }),
+    );
+    fx.git(["add", "--", oldRel]);
+    fx.git(["commit", "-m", "seed a"]);
+
+    fx.git(["config", "commit.gpgsign", "true"]);
+    fx.git(["config", "gpg.program", gpgWrapper]);
+
+    const readyFile = join(fx.baseDir, "signer-move-fail.pid");
+    const opened = await openRepo(fx.repoDir, {
+      gitEnv: {
+        ...fx.gitEnv,
+        EPILITH_SIGN_READY_FILE: readyFile,
+      },
+      commitTimeoutMs: 10_000,
+    });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    const repo = opened.value;
+
+    const read1 = await repo.readPage("P101010");
+    expect(read1.ok).toBe(true);
+    if (!read1.ok) return;
+
+    const pendingMove = repo.movePage("P101010", read1.value.version, newRel, {
+      kind: "named",
+      name: "claude/planner",
+    });
+
+    const signerPid = Number((await waitForFile(readyFile)).trim());
+
+    // Edit b.md while signing is waiting, then fail the signature.
+    const editedInB = samplePageText({
+      id: "P101010",
+      title: "Move Rollback",
+      body: "edited in b while signing\n",
+    });
+    writeFileSync(newFull, editedInB);
+    process.kill(signerPid, "SIGUSR2");
+
+    const moveRes = await pendingMove;
+    expect(moveRes.ok).toBe(false);
+    if (!moveRes.ok) {
+      expect(moveRes.error.code).toBe("COMMIT_FAILED");
+      expect(moveRes.error.message).toContain(oldRel);
+      expect(moveRes.error.message).toContain(newRel);
+    }
+
+    // Only the old path exists, carrying the user's edit; nothing is staged.
+    expect(existsSync(oldFull)).toBe(true);
+    expect(existsSync(newFull)).toBe(false);
+    expect(readFileSync(oldFull, "utf8")).toBe(editedInB);
+    expect(fx.git(["status", "--porcelain=v1"])).toBe(` M ${oldRel}\n`);
+
+    // readPage works cleanly (no DUPLICATE_ID).
+    const readAfter = await repo.readPage("P101010");
+    expect(readAfter.ok).toBe(true);
+    if (!readAfter.ok) return;
+    expect(readAfter.value.path).toBe(oldRel);
+    expect(readAfter.value.page.body).toBe("edited in b while signing\n");
+
+    // Next save commits the user's edit as an outside user commit first, then the agent's change.
+    fx.git(["config", "commit.gpgsign", "false"]);
+    const nextSave = await repo.changePage(
+      "P101010",
+      readAfter.value.version,
+      { body: "edited in b while signing\nagent follow-up\n" },
+      { kind: "named", name: "claude/planner" },
+    );
+    expect(nextSave.ok && nextSave.value.changed).toBe(true);
+
+    const recent = fx
+      .git(["log", "-n", "2", "--format=%an <%ae> | %s"])
+      .trim()
+      .split("\n");
+    expect(recent).toEqual([
+      "claude/planner <claude-planner@epilith.invalid> | change note P101010: Move Rollback",
+      "Owner <owner@example.com> | change note P101010 outside Epilith: Move Rollback",
+    ]);
+    expect(fx.git(["cat-file", "-p", `HEAD~1:${oldRel}`])).toBe(editedInB);
+    expect(fx.git(["status", "--porcelain=v1"])).toBe("");
+  });
+
+  it("keeps a created file edited while signing fails, leaves nothing staged, and reports it was not removed", async () => {
+    const fx = trackFixture(
+      createTestRepo({
+        initialCommit: true,
+        userName: "Owner",
+        userEmail: "owner@example.com",
+      }),
+    );
+    const gpgWrapper = join(fx.baseDir, "gpg-wait-create.sh");
+    writeFileSync(
+      gpgWrapper,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(WAIT_SIGN_SCRIPT)} "$@"\n`,
+    );
+    chmodSync(gpgWrapper, 0o755);
+
+    fx.git(["config", "commit.gpgsign", "true"]);
+    fx.git(["config", "gpg.program", gpgWrapper]);
+
+    const targetRel = "docs/note/created-pending.md";
+    const targetFull = join(fx.repoDir, targetRel);
+    const readyFile = join(fx.baseDir, "signer-create-fail.pid");
+    const opened = await openRepo(fx.repoDir, {
+      gitEnv: {
+        ...fx.gitEnv,
+        EPILITH_SIGN_READY_FILE: readyFile,
+      },
+      commitTimeoutMs: 10_000,
+    });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+
+    const pendingCreate = opened.value.createPage(
+      {
+        type: "note",
+        title: "Created Pending",
+        created: "2026-12-25",
+        path: targetRel,
+        body: "initial create\n",
+      },
+      { kind: "named", name: "claude/planner" },
+    );
+
+    const signerPid = Number((await waitForFile(readyFile)).trim());
+
+    const editedText = `${readFileSync(targetFull, "utf8")}user edit during signing\n`;
+    writeFileSync(targetFull, editedText);
+    process.kill(signerPid, "SIGUSR2");
+
+    const createRes = await pendingCreate;
+    expect(createRes.ok).toBe(false);
+    if (!createRes.ok) {
+      expect(createRes.error.code).toBe("COMMIT_FAILED");
+      expect(createRes.error.message).toContain(targetRel);
+      expect(createRes.error.message).toMatch(/not removed/i);
+    }
+
+    // File stays on disk with the user's edit; nothing is staged in git.
+    expect(readFileSync(targetFull, "utf8")).toBe(editedText);
+    expect(fx.git(["status", "--porcelain=v1", "-uall"])).toBe(
+      `?? ${targetRel}\n`,
+    );
+  });
+
   it("rolls back cleanly and includes a signing hint when gpg signing fails or hangs", async () => {
     const fx = trackFixture(createTestRepo({ initialCommit: true }));
     const openedSeed = await openRepo(fx.repoDir, { gitEnv: fx.gitEnv });
