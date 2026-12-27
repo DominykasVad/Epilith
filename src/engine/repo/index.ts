@@ -25,6 +25,8 @@ export type {
   OpenRepoOptions,
   PageChanges,
   PageDeletion,
+  PageDiff,
+  PageDiffSide,
   PageEntry,
   PageHistoryOptions,
   PageHistoryResult,

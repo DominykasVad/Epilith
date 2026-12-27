@@ -1,3 +1,4 @@
+import type { TextDiff } from "../diff/index.js";
 import type { Page, PageError } from "../page/index.js";
 import type { Writer } from "./writer.js";
 
@@ -215,6 +216,21 @@ export interface DeletedPage {
   readonly deletion?: PageDeletion;
 }
 
+export interface PageDiffSide {
+  readonly path: string;
+  /** The last known title if this side has no readable header. */
+  readonly title: string;
+  readonly version: string;
+  /** False if this side isn't a valid page and was compared as mere text. */
+  readonly readable: boolean;
+}
+
+export interface PageDiff {
+  readonly from: PageDiffSide;
+  readonly to: PageDiffSide;
+  readonly diff: TextDiff;
+}
+
 export interface Repo {
   readonly root: string;
   readonly gitDir: string;
@@ -231,6 +247,8 @@ export interface Repo {
   ): Promise<RepoResult<ReadPageVersionResult>>;
   /** Pages that are in the history but not on disk, newest deletion first. */
   listDeletedPages(): Promise<RepoResult<readonly DeletedPage[]>>;
+  /** Each side is a commit from the page's history, or `"current"`. */
+  diffPage(id: string, from: string, to: string): Promise<RepoResult<PageDiff>>;
   createPage(
     input: CreateRepoPageInput,
     writer: Writer,
