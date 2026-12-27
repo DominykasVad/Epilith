@@ -29,7 +29,9 @@ export type RepoErrorCode =
   | "DETACHED_HEAD"
   | "CONFLICT"
   | "COMMIT_FAILED"
-  | "ROLLBACK_FAILED";
+  | "ROLLBACK_FAILED"
+  | "VERSION_NOT_FOUND"
+  | "VERSION_DELETED";
 
 export interface RepoError {
   readonly code: RepoErrorCode;
@@ -42,6 +44,8 @@ export interface RepoError {
   readonly currentVersion?: string | null;
   readonly currentPath?: string | null;
   readonly gitMessage?: string;
+  /** For `VERSION_DELETED`: the commit holding the page as it was before. */
+  readonly previousCommit?: string;
 }
 
 export type RepoResult<T> =
@@ -129,6 +133,61 @@ export type ChangePageResult =
       readonly page: Page;
       readonly path: string;
       readonly commit: null;
+    };
+
+export type VersionWriter =
+  | { readonly kind: "named"; readonly name: string }
+  | { readonly kind: "user"; readonly name: string };
+
+export type PageVersionKind =
+  | { readonly kind: "created" }
+  | { readonly kind: "changed" }
+  | { readonly kind: "moved"; readonly fromPath: string }
+  | { readonly kind: "deleted" }
+  /** `restoredFrom` comes from the commit message: show it, never run it. */
+  | { readonly kind: "restored"; readonly restoredFrom: string }
+  | { readonly kind: "merged" };
+
+export type PageVersion = PageVersionKind & {
+  readonly commit: string;
+  /** Author date, ISO 8601. */
+  readonly date: string;
+  readonly subject: string;
+  readonly writer: VersionWriter;
+  readonly path: string;
+  /** The last known title if this version has no readable header. */
+  readonly title: string;
+  /** Null for a deletion, and for a file over the size limit (never read). */
+  readonly version: string | null;
+  /** False for a deletion and for a file that isn't a valid page. */
+  readonly readable: boolean;
+};
+
+export interface UncommittedPage {
+  readonly path: string;
+  /** Null if the page is gone from disk, or its file is over the size limit. */
+  readonly version: string | null;
+}
+
+export interface PageHistoryOptions {
+  readonly limit?: number;
+}
+
+export interface PageHistoryResult {
+  /** Newest first. */
+  readonly versions: readonly PageVersion[];
+  /** False if older versions exist, or may exist, that are not listed. */
+  readonly complete: boolean;
+  readonly uncommitted?: UncommittedPage;
+}
+
+export type ReadPageVersionResult =
+  | (ReadPageResult & { readonly readable: true })
+  | {
+      readonly readable: false;
+      readonly bytes: Uint8Array;
+      readonly path: string;
+      readonly version: string;
     };
 
 export interface Repo {
