@@ -10,12 +10,15 @@ import {
 import { changePageInRepo } from "./change.js";
 import { createPageInRepo } from "./create.js";
 import { deletePageInRepo } from "./delete.js";
+import { listDeletedPages } from "./deleted.js";
+import { diffPage } from "./diff-page.js";
 import type { RepoContext } from "./git-commit.js";
 import { pageHistory, readPageVersion } from "./history.js";
 import { DEFAULT_LOCK_TIMEOUT_MS } from "./lock.js";
 import { movePageInRepo } from "./move.js";
 import { assertDocsDirValid } from "./path.js";
 import { listPages, readPage } from "./read.js";
+import { restorePage } from "./restore-page.js";
 import {
   type CreateRepoPageInput,
   type OpenRepoOptions,
@@ -23,6 +26,7 @@ import {
   type PageHistoryOptions,
   type Repo,
   type RepoResult,
+  type RestorePageOptions,
   repoErr,
   repoOk,
 } from "./types.js";
@@ -182,6 +186,16 @@ export async function openRepo(
       pageHistory(ctx, id, historyOptions),
     readPageVersion: (id: string, commit: string) =>
       readPageVersion(ctx, id, commit),
+    listDeletedPages: () => listDeletedPages(ctx),
+    diffPage: (id: string, from: string, to: string) =>
+      diffPage(ctx, id, from, to),
+    restorePage: (
+      id: string,
+      commit: string,
+      baseVersion: string | null,
+      writer: Writer,
+      restoreOptions?: RestorePageOptions,
+    ) => restorePage(ctx, id, commit, baseVersion, writer, restoreOptions),
     createPage: (input: CreateRepoPageInput, writer: Writer) =>
       createPageInRepo(ctx, input, writer),
     changePage: (

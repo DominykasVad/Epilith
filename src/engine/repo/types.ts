@@ -1,3 +1,4 @@
+import type { TextDiff } from "../diff/index.js";
 import type { Page, PageError } from "../page/index.js";
 import type { Writer } from "./writer.js";
 
@@ -190,6 +191,51 @@ export type ReadPageVersionResult =
       readonly version: string;
     };
 
+/** The commit that deleted a page. */
+export interface PageDeletion {
+  readonly commit: string;
+  /** Author date, ISO 8601. */
+  readonly date: string;
+  readonly writer: VersionWriter;
+}
+
+export interface DeletedPage {
+  readonly id: string;
+  readonly type: string;
+  readonly title: string;
+  /** Where the page was last. */
+  readonly path: string;
+  /** The newest version that can be restored; null if there is none. */
+  readonly lastReadableCommit: string | null;
+  /** False if the page is gone from disk but still in HEAD. */
+  readonly committed: boolean;
+  /**
+   * Missing if not committed, and if a merge left the page out although no
+   * commit deleted it.
+   */
+  readonly deletion?: PageDeletion;
+}
+
+export interface PageDiffSide {
+  readonly path: string;
+  /** The last known title if this side has no readable header. */
+  readonly title: string;
+  readonly version: string;
+  /** False if this side isn't a valid page and was compared as mere text. */
+  readonly readable: boolean;
+}
+
+export interface PageDiff {
+  readonly from: PageDiffSide;
+  readonly to: PageDiffSide;
+  readonly diff: TextDiff;
+}
+
+export interface RestorePageOptions {
+  /** Only for a deleted page; the default is its last path. */
+  readonly path?: string;
+}
+
 export interface Repo {
   readonly root: string;
   readonly gitDir: string;
@@ -204,6 +250,18 @@ export interface Repo {
     id: string,
     commit: string,
   ): Promise<RepoResult<ReadPageVersionResult>>;
+  /** Pages that are in the history but not on disk, newest deletion first. */
+  listDeletedPages(): Promise<RepoResult<readonly DeletedPage[]>>;
+  /** Each side is a commit from the page's history, or `"current"`. */
+  diffPage(id: string, from: string, to: string): Promise<RepoResult<PageDiff>>;
+  /** `baseVersion` is null for a deleted page. */
+  restorePage(
+    id: string,
+    commit: string,
+    baseVersion: string | null,
+    writer: Writer,
+    options?: RestorePageOptions,
+  ): Promise<RepoResult<ChangePageResult>>;
   createPage(
     input: CreateRepoPageInput,
     writer: Writer,

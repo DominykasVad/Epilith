@@ -17,12 +17,14 @@ import {
   type FollowedPages,
   type FollowedVersion,
   followPages,
+  type PageOwner,
 } from "./history-pages.js";
 import { type DocsScanResult, scanDocs } from "./read.js";
 import {
   type PageHistoryOptions,
   type PageHistoryResult,
   type ReadPageVersionResult,
+  type RepoError,
   type RepoResult,
   repoErr,
   repoOk,
@@ -31,7 +33,7 @@ import {
 
 const FULL_HASH_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
-function invalidId(id: string): RepoResult<never> {
+export function invalidId(id: string): RepoResult<never> {
   return repoErr(
     "INVALID_ID",
     `Invalid page ID "${id}": must be 7 upper-case characters from 0-9 and A-Z excluding I, L, O, and U.`,
@@ -56,15 +58,30 @@ async function differsFromHead(
   return status.ok ? repoOk(status.value.length > 0) : status;
 }
 
-/** Where the page is at HEAD, by its last committed content. */
-async function pathsAtHead(
+/** A file at HEAD that belongs to a page, by its last committed content. */
+export interface HeadFile extends PageOwner {
+  readonly path: string;
+  /** Why the file that is on disk at this path can't be read as a page. */
+  readonly problem: RepoError | null;
+}
+
+/** What git and the disk say about all pages, each read once. */
+export interface DocsState {
+  readonly history: DocsHistory;
+  readonly pages: FollowedPages;
+  readonly scan: DocsScanResult;
+  readonly filesAtHead: ReadonlyMap<string, readonly HeadFile[]>;
+}
+
+async function readFilesAtHead(
   ctx: RepoContext,
   history: DocsHistory,
   pages: FollowedPages,
-  id: string,
-): Promise<RepoResult<string[]>> {
-  if (history.head === null || !pages.versions.has(id)) {
-    return repoOk([]);
+  scan: DocsScanResult,
+): Promise<RepoResult<Map<string, HeadFile[]>>> {
+  const files = new Map<string, HeadFile[]>();
+  if (history.head === null) {
+    return repoOk(files);
   }
   const tree = await gitOutput(ctx, [
     "ls-tree",
@@ -78,23 +95,59 @@ async function pathsAtHead(
   if (!tree.ok) {
     return tree;
   }
-  const paths: string[] = [];
+  // A duplicate ID is a problem between files that can be read.
+  const problems = new Map(
+    scan.problems
+      .filter(({ error }) => error.code !== "DUPLICATE_ID")
+      .map(({ path, error }) => [path, error]),
+  );
   for (const entry of tree.value.toString("utf8").split("\0")) {
     const tab = entry.indexOf("\t");
     const path = entry.slice(tab + 1);
     const blob = entry.slice(0, tab).split(" ")[2];
-    if (blob !== undefined && pages.ownerOf(path, blob) === id) {
-      paths.push(path);
+    const owner = blob === undefined ? null : pages.ownerOf(path, blob);
+    if (owner !== null) {
+      const { id, type, title } = owner;
+      const list = files.get(id) ?? [];
+      files.set(id, list);
+      list.push({ id, type, title, path, problem: problems.get(path) ?? null });
     }
   }
-  return repoOk(paths);
+  return repoOk(files);
+}
+
+export async function readDocsState(
+  ctx: RepoContext,
+): Promise<RepoResult<DocsState>> {
+  const history = await readDocsHistory(ctx);
+  if (!history.ok) {
+    return history;
+  }
+  const scan = await scanDocs(ctx.root);
+  if (!scan.ok) {
+    return scan;
+  }
+  const pages = followPages(history.value);
+  const filesAtHead = await readFilesAtHead(
+    ctx,
+    history.value,
+    pages,
+    scan.value,
+  );
+  if (!filesAtHead.ok) {
+    return filesAtHead;
+  }
+  return repoOk({
+    history: history.value,
+    pages,
+    scan: scan.value,
+    filesAtHead: filesAtHead.value,
+  });
 }
 
 async function findUncommitted(
   ctx: RepoContext,
-  history: DocsHistory,
-  pages: FollowedPages,
-  scan: DocsScanResult,
+  { scan, filesAtHead }: DocsState,
   id: string,
 ): Promise<RepoResult<UncommittedPage | null>> {
   const single = scan.byId.get(id);
@@ -113,24 +166,17 @@ async function findUncommitted(
   }
 
   // No readable file has the ID: it was removed, or its header was broken.
-  const headPaths = await pathsAtHead(ctx, history, pages, id);
-  if (!headPaths.ok) {
-    return headPaths;
-  }
-  for (const path of headPaths.value) {
+  for (const { path, problem } of filesAtHead.get(id) ?? []) {
     const differs = await differsFromHead(ctx, path);
     if (!differs.ok) {
       return differs;
     }
     if (differs.value) {
       // Only files the scan reached are read, so no symlink is followed.
-      const isBroken = scan.problems.some(
-        (problem) =>
-          problem.path === path && problem.error.code === "PAGE_ERROR",
-      );
-      const bytes = isBroken
-        ? await readExactFileBytes(join(ctx.root, path))
-        : null;
+      const bytes =
+        problem?.code === "PAGE_ERROR"
+          ? await readExactFileBytes(join(ctx.root, path))
+          : null;
       return repoOk({ path, version: bytes && pageVersion(bytes) });
     }
   }
@@ -153,18 +199,13 @@ export async function pageHistory(
     );
   }
 
-  const history = await readDocsHistory(ctx);
-  if (!history.ok) {
-    return history;
+  const state = await readDocsState(ctx);
+  if (!state.ok) {
+    return state;
   }
-  const scan = await scanDocs(ctx.root);
-  if (!scan.ok) {
-    return scan;
-  }
-
-  const pages = followPages(history.value);
+  const { history, pages, scan } = state.value;
   const all = pages.versions.get(id) ?? [];
-  if (all.length === 0 && !scan.value.allIds.has(id)) {
+  if (all.length === 0 && !scan.allIds.has(id)) {
     return repoErr(
       "PAGE_NOT_FOUND",
       `Page "${id}" was not found under "docs/" or in the history.`,
@@ -172,13 +213,7 @@ export async function pageHistory(
     );
   }
 
-  const uncommitted = await findUncommitted(
-    ctx,
-    history.value,
-    pages,
-    scan.value,
-    id,
-  );
+  const uncommitted = await findUncommitted(ctx, state.value, id);
   if (!uncommitted.ok) {
     return uncommitted;
   }
@@ -186,9 +221,17 @@ export async function pageHistory(
   const versions = all.slice(0, limit).map((item) => item.version);
   return repoOk({
     versions,
-    complete: !history.value.shallow && versions.length === all.length,
+    complete: !history.shallow && versions.length === all.length,
     ...(uncommitted.value !== null ? { uncommitted: uncommitted.value } : {}),
   });
+}
+
+export interface LoadedVersion {
+  readonly path: string;
+  readonly title: string;
+  readonly version: string;
+  readonly readable: boolean;
+  readonly bytes: Buffer;
 }
 
 function deletedError(
@@ -216,27 +259,14 @@ function deletedError(
   );
 }
 
-export async function readPageVersion(
+/** Reads one version's content. Only commits from the page's history pass. */
+export async function loadVersion(
   ctx: RepoContext,
+  pages: FollowedPages,
   id: string,
   commit: string,
-): Promise<RepoResult<ReadPageVersionResult>> {
-  if (!isValidPageId(id)) {
-    return invalidId(id);
-  }
-  if (typeof commit !== "string" || !FULL_HASH_PATTERN.test(commit)) {
-    return repoErr(
-      "INVALID_INPUT",
-      "The commit must be a full hash (40 or 64 hex characters), as listed in the page's history.",
-      { id },
-    );
-  }
-
-  const history = await readDocsHistory(ctx);
-  if (!history.ok) {
-    return history;
-  }
-  const versions = followPages(history.value).versions.get(id) ?? [];
+): Promise<RepoResult<LoadedVersion>> {
+  const versions = pages.versions.get(id) ?? [];
   const index = versions.findIndex(
     (item) => item.version.commit === commit.toLowerCase(),
   );
@@ -252,7 +282,7 @@ export async function readPageVersion(
     return deletedError(id, found, versions.slice(index + 1));
   }
 
-  const { path, version } = found.version;
+  const { path, title, version, readable } = found.version;
   if (version === null) {
     return repoErr(
       "FILE_TOO_LARGE",
@@ -266,6 +296,41 @@ export async function readPageVersion(
     return blobs;
   }
   const bytes = blobs.value.get(found.blob) ?? Buffer.alloc(0);
+  return repoOk({ path, title, version, readable, bytes });
+}
+
+export function checkFullHash(id: string, commit: string): RepoResult<void> {
+  if (typeof commit !== "string" || !FULL_HASH_PATTERN.test(commit)) {
+    return repoErr(
+      "INVALID_INPUT",
+      "The commit must be a full hash (40 or 64 hex characters), as listed in the page's history.",
+      { id },
+    );
+  }
+  return repoOk(undefined);
+}
+
+export async function readPageVersion(
+  ctx: RepoContext,
+  id: string,
+  commit: string,
+): Promise<RepoResult<ReadPageVersionResult>> {
+  if (!isValidPageId(id)) {
+    return invalidId(id);
+  }
+  const valid = checkFullHash(id, commit);
+  if (!valid.ok) {
+    return valid;
+  }
+  const history = await readDocsHistory(ctx);
+  if (!history.ok) {
+    return history;
+  }
+  const loaded = await loadVersion(ctx, followPages(history.value), id, commit);
+  if (!loaded.ok) {
+    return loaded;
+  }
+  const { bytes, path, version } = loaded.value;
   const parsed = parsePage(bytes);
   return repoOk(
     parsed.ok

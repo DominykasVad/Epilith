@@ -21,6 +21,7 @@ import {
   type RepoContext,
   verifyFileUnchangedOnDisk,
 } from "./git-commit.js";
+import { readDocsState } from "./history.js";
 import { withRepoLock } from "./lock.js";
 import { checkTargetPathAvailable, validateRepoPath } from "./path.js";
 import { pageErrorToRepoError, type ScannedPage } from "./read.js";
@@ -193,6 +194,68 @@ async function assertPathFreeInGit(
   return repoOk(undefined);
 }
 
+/**
+ * Makes sure that no file belongs to the page any more, and returns those whose
+ * deletion isn't committed. Must run under the lock, right before the restore.
+ */
+async function confirmPageMissing(
+  ctx: RepoContext,
+  id: string,
+): Promise<RepoResult<readonly MissingTrackedPage[]>> {
+  const found = await findPageForWrite(ctx, id, "restoring");
+  if (!found.ok) {
+    return found;
+  }
+  if (found.value !== undefined) {
+    return pageExistsConflict(found.value);
+  }
+
+  const deleted: MissingTrackedPage[] = [];
+  if ((await getHeadSha(ctx)) !== null) {
+    const missing = await findMissingTrackedSameIdPaths(ctx, id);
+    if (!missing.ok) {
+      return missing;
+    }
+    for (const item of missing.value) {
+      // Git also reports a file that was only removed from the index. While
+      // something is on disk there, a commit of the path would not be a deletion.
+      if (!(await entryExists(join(ctx.root, item.path)))) {
+        deleted.push(item);
+      }
+    }
+  }
+
+  // Only the history knows whose file it is once the header is broken. Any file
+  // left in HEAD would make the restored page a second one with the same ID.
+  const state = await readDocsState(ctx);
+  if (!state.ok) {
+    return state;
+  }
+  for (const { path, problem } of state.value.filesAtHead.get(id) ?? []) {
+    if (problem !== null) {
+      return repoErr(
+        "PAGE_ERROR",
+        `Page "${id}" is not deleted: its file "${path}" is still there, but its header can't be read. ${problem.message} Repair the file, or delete it and commit that, then restore again.`,
+        {
+          id,
+          path,
+          ...(problem.pageError !== undefined
+            ? { pageError: problem.pageError }
+            : {}),
+        },
+      );
+    }
+    if (!deleted.some((item) => item.path === path)) {
+      return repoErr(
+        "PATH_EXISTS",
+        `Page "${id}" is still in git at "${path}", although it is no longer there on disk. Commit that change first, then restore again.`,
+        { id, path },
+      );
+    }
+  }
+  return repoOk(deleted);
+}
+
 async function commitOutsideDeletion(
   ctx: RepoContext,
   deleted: readonly MissingTrackedPage[],
@@ -220,6 +283,7 @@ async function commitOutsideDeletion(
 async function restoreMissingPage(
   ctx: RepoContext,
   path: string,
+  deleted: readonly MissingTrackedPage[],
   restoration: Restoration,
 ): Promise<RepoResult<ChangePageResult>> {
   const { page, bytes, message, writer } = restoration;
@@ -233,26 +297,10 @@ async function restoreMissingPage(
     return available;
   }
 
-  const headExists = (await getHeadSha(ctx)) !== null;
-  const deleted: MissingTrackedPage[] = [];
-  if (headExists) {
-    const missing = await findMissingTrackedSameIdPaths(ctx, page.id);
-    if (!missing.ok) {
-      return missing;
-    }
-    for (const item of missing.value) {
-      // Git also reports a file that was only removed from the index. While
-      // something is on disk there, a commit of the path would not be a deletion.
-      if (!(await entryExists(join(ctx.root, item.path)))) {
-        deleted.push(item);
-      }
-    }
-  }
-
   const freeInGit = await assertPathFreeInGit(
     ctx,
     path,
-    headExists,
+    (await getHeadSha(ctx)) !== null,
     deleted.map((item) => item.path),
   );
   if (!freeInGit.ok) {
@@ -267,12 +315,9 @@ async function restoreMissingPage(
 
     // The commit may have waited for a signature; the user may have brought the
     // page back or used the target path meanwhile.
-    const found = await findPageForWrite(ctx, page.id, "restoring");
-    if (!found.ok) {
-      return found;
-    }
-    if (found.value !== undefined) {
-      return pageExistsConflict(found.value);
+    const stillMissing = await confirmPageMissing(ctx, page.id);
+    if (!stillMissing.ok) {
+      return stillMissing;
     }
     const stillAvailable = await checkTargetPathAvailable(ctx.root, path);
     if (!stillAvailable.ok) {
@@ -397,6 +442,12 @@ export async function restorePageText(
           "restoring",
         );
         if (!loaded.ok) {
+          const { code, currentText } = loaded.error;
+          if (code === "CONFLICT" && currentText === null) {
+            // Not found by its ID: deleted, or there with a broken header?
+            const missing = await confirmPageMissing(ctx, id);
+            return missing.ok ? loaded : missing;
+          }
           return loaded;
         }
         if (path !== undefined) {
@@ -409,12 +460,9 @@ export async function restorePageText(
         return restoreExistingPage(ctx, loaded.value, restoration);
       }
 
-      const found = await findPageForWrite(ctx, id, "restoring");
-      if (!found.ok) {
-        return found;
-      }
-      if (found.value !== undefined) {
-        return pageExistsConflict(found.value);
+      const missing = await confirmPageMissing(ctx, id);
+      if (!missing.ok) {
+        return missing;
       }
       if (path === undefined) {
         return repoErr(
@@ -423,7 +471,7 @@ export async function restorePageText(
           { id },
         );
       }
-      return restoreMissingPage(ctx, path, restoration);
+      return restoreMissingPage(ctx, path, missing.value, restoration);
     },
     { timeoutMs: ctx.lockTimeoutMs },
   );

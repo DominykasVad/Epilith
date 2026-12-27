@@ -7,6 +7,8 @@ const RESTORED_FROM_PATTERN =
 
 export interface FollowedVersion {
   readonly version: PageVersion;
+  /** The last known type if this version has no readable header. */
+  readonly type: string;
   /** The content after the commit; null for a deletion. */
   readonly blob: string | null;
   /** The content before the commit, for a deletion. */
@@ -17,18 +19,19 @@ export interface FollowedPages {
   /** The versions of every page that ever existed, newest first, by page ID. */
   readonly versions: ReadonlyMap<string, readonly FollowedVersion[]>;
   /** The page that a blob at a path belongs to, even if it isn't readable. */
-  ownerOf(path: string, blob: string): string | null;
+  ownerOf(path: string, blob: string): PageOwner | null;
 }
 
-interface Owner {
+export interface PageOwner {
   readonly id: string;
+  readonly type: string;
   readonly title: string;
 }
 
 interface Side {
   readonly path: string;
   readonly blob: string;
-  readonly title: string;
+  readonly owner: PageOwner;
 }
 
 interface AfterSide extends Side {
@@ -79,10 +82,10 @@ export function followPages(history: DocsHistory): FollowedPages {
   // Unreadable content has no ID of its own: it belongs to the page that was at
   // its path. Remembered per path and blob, not per path alone, because the
   // commits of parallel branches arrive interleaved.
-  const unreadableOwners = new Map<string, Owner>();
+  const unreadableOwners = new Map<string, PageOwner>();
   const versions = new Map<string, FollowedVersion[]>();
 
-  const findOwner = (path: string, blob: string): Owner | null => {
+  const findOwner = (path: string, blob: string): PageOwner | null => {
     const info = history.blobs.get(blob);
     return info?.readable === true
       ? info
@@ -109,7 +112,7 @@ export function followPages(history: DocsHistory): FollowedPages {
         if (known === null) {
           unreadableOwners.delete(key);
         } else {
-          unreadableOwners.set(key, { id: known.id, title: known.title });
+          unreadableOwners.set(key, known);
         }
       }
 
@@ -118,7 +121,7 @@ export function followPages(history: DocsHistory): FollowedPages {
         pageChange(owner.id).after.push({
           path,
           blob: after,
-          title: owner.title,
+          owner,
           samePath: owners.some((old) => old?.id === owner.id),
         });
       }
@@ -136,7 +139,7 @@ export function followPages(history: DocsHistory): FollowedPages {
         pageChange(known.id).gone.push({
           path,
           blob: oldBlob,
-          title: known.title,
+          owner: known,
         });
       }
     }
@@ -158,7 +161,7 @@ export function followPages(history: DocsHistory): FollowedPages {
         subject: commit.subject,
         writer: writerOf(commit),
         path: shown.path,
-        title: shown.title,
+        title: shown.owner.title,
         version: info?.version ?? null,
         readable: info?.readable ?? false,
       };
@@ -166,6 +169,7 @@ export function followPages(history: DocsHistory): FollowedPages {
       versions.set(id, list);
       list.push({
         version,
+        type: shown.owner.type,
         blob: kept?.blob ?? null,
         deletedBlob: kept === undefined ? shown.blob : null,
       });
@@ -175,8 +179,5 @@ export function followPages(history: DocsHistory): FollowedPages {
   for (const list of versions.values()) {
     list.reverse();
   }
-  return {
-    versions,
-    ownerOf: (path, blob) => findOwner(path, blob)?.id ?? null,
-  };
+  return { versions, ownerOf: findOwner };
 }
