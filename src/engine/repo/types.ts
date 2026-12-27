@@ -190,6 +190,31 @@ export type ReadPageVersionResult =
       readonly version: string;
     };
 
+/** The commit that deleted a page. */
+export interface PageDeletion {
+  readonly commit: string;
+  /** Author date, ISO 8601. */
+  readonly date: string;
+  readonly writer: VersionWriter;
+}
+
+export interface DeletedPage {
+  readonly id: string;
+  readonly type: string;
+  readonly title: string;
+  /** Where the page was last. */
+  readonly path: string;
+  /** The newest version that can be restored; null if there is none. */
+  readonly lastReadableCommit: string | null;
+  /** False if the page is gone from disk but still in HEAD. */
+  readonly committed: boolean;
+  /**
+   * Missing if not committed, and if a merge left the page out although no
+   * commit deleted it.
+   */
+  readonly deletion?: PageDeletion;
+}
+
 export interface Repo {
   readonly root: string;
   readonly gitDir: string;
@@ -204,6 +229,8 @@ export interface Repo {
     id: string,
     commit: string,
   ): Promise<RepoResult<ReadPageVersionResult>>;
+  /** Pages that are in the history but not on disk, newest deletion first. */
+  listDeletedPages(): Promise<RepoResult<readonly DeletedPage[]>>;
   createPage(
     input: CreateRepoPageInput,
     writer: Writer,

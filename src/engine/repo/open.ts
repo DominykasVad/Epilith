@@ -10,6 +10,7 @@ import {
 import { changePageInRepo } from "./change.js";
 import { createPageInRepo } from "./create.js";
 import { deletePageInRepo } from "./delete.js";
+import { listDeletedPages } from "./deleted.js";
 import type { RepoContext } from "./git-commit.js";
 import { pageHistory, readPageVersion } from "./history.js";
 import { DEFAULT_LOCK_TIMEOUT_MS } from "./lock.js";
@@ -182,6 +183,7 @@ export async function openRepo(
       pageHistory(ctx, id, historyOptions),
     readPageVersion: (id: string, commit: string) =>
       readPageVersion(ctx, id, commit),
+    listDeletedPages: () => listDeletedPages(ctx),
     createPage: (input: CreateRepoPageInput, writer: Writer) =>
       createPageInRepo(ctx, input, writer),
     changePage: (
