@@ -196,6 +196,14 @@ export interface Repo {
   readonly gitCommonDir: string;
   listPages(): Promise<RepoResult<ListPagesResult>>;
   readPage(id: string): Promise<RepoResult<ReadPageResult>>;
+  pageHistory(
+    id: string,
+    options?: PageHistoryOptions,
+  ): Promise<RepoResult<PageHistoryResult>>;
+  readPageVersion(
+    id: string,
+    commit: string,
+  ): Promise<RepoResult<ReadPageVersionResult>>;
   createPage(
     input: CreateRepoPageInput,
     writer: Writer,

@@ -11,6 +11,7 @@ import { changePageInRepo } from "./change.js";
 import { createPageInRepo } from "./create.js";
 import { deletePageInRepo } from "./delete.js";
 import type { RepoContext } from "./git-commit.js";
+import { pageHistory, readPageVersion } from "./history.js";
 import { DEFAULT_LOCK_TIMEOUT_MS } from "./lock.js";
 import { movePageInRepo } from "./move.js";
 import { assertDocsDirValid } from "./path.js";
@@ -19,6 +20,7 @@ import {
   type CreateRepoPageInput,
   type OpenRepoOptions,
   type PageChanges,
+  type PageHistoryOptions,
   type Repo,
   type RepoResult,
   repoErr,
@@ -176,6 +178,10 @@ export async function openRepo(
     gitCommonDir,
     listPages: () => listPages(root),
     readPage: (id: string) => readPage(root, id),
+    pageHistory: (id: string, historyOptions?: PageHistoryOptions) =>
+      pageHistory(ctx, id, historyOptions),
+    readPageVersion: (id: string, commit: string) =>
+      readPageVersion(ctx, id, commit),
     createPage: (input: CreateRepoPageInput, writer: Writer) =>
       createPageInRepo(ctx, input, writer),
     changePage: (
