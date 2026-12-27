@@ -231,6 +231,11 @@ export interface PageDiff {
   readonly diff: TextDiff;
 }
 
+export interface RestorePageOptions {
+  /** Only for a deleted page; the default is its last path. */
+  readonly path?: string;
+}
+
 export interface Repo {
   readonly root: string;
   readonly gitDir: string;
@@ -249,6 +254,14 @@ export interface Repo {
   listDeletedPages(): Promise<RepoResult<readonly DeletedPage[]>>;
   /** Each side is a commit from the page's history, or `"current"`. */
   diffPage(id: string, from: string, to: string): Promise<RepoResult<PageDiff>>;
+  /** `baseVersion` is null for a deleted page. */
+  restorePage(
+    id: string,
+    commit: string,
+    baseVersion: string | null,
+    writer: Writer,
+    options?: RestorePageOptions,
+  ): Promise<RepoResult<ChangePageResult>>;
   createPage(
     input: CreateRepoPageInput,
     writer: Writer,

@@ -40,6 +40,7 @@ export type {
   RepoError,
   RepoErrorCode,
   RepoResult,
+  RestorePageOptions,
   UncommittedPage,
   VersionWriter,
 } from "./types.js";
