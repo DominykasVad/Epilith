@@ -9,6 +9,7 @@ import {
 import {
   isValidPageId,
   MAX_FILE_BYTES,
+  type Page,
   pageVersion,
   parsePage,
 } from "../page/index.js";
@@ -58,7 +59,22 @@ export interface CommitAndRecoverOptions {
   readonly primaryPath?: string;
   /** True when `files` is a `[from, to]` single-rename move pair. */
   readonly isMove?: boolean;
+  /**
+   * True when `files` were already in their `after` state before Epilith got
+   * involved (the user's own change). A failed commit then leaves disk and index
+   * alone, because that state is the one to keep.
+   */
+  readonly alreadyOnDisk?: boolean;
 }
+
+/** A page file that HEAD has and the disk doesn't. */
+export interface MissingTrackedPage {
+  readonly path: string;
+  readonly page: Page;
+  readonly bytes: Buffer;
+}
+
+type WriteAction = "saving" | "moving" | "deleting" | "restoring";
 
 export async function assertRepoWritable(
   ctx: RepoContext,
@@ -142,12 +158,15 @@ export function validateExistingPageWriteArgs(
   return validWriter;
 }
 
-export async function loadExistingPageForWrite(
+/**
+ * Finds the one file with this page ID, or undefined if there is none. Refuses
+ * when the repository can't be written to or two files share the ID.
+ */
+export async function findPageForWrite(
   ctx: RepoContext,
   id: string,
-  baseVersion: string,
-  action: "saving" | "moving" | "deleting",
-): Promise<RepoResult<ScannedPage>> {
+  action: WriteAction,
+): Promise<RepoResult<ScannedPage | undefined>> {
   const writable = await assertRepoWritable(ctx);
   if (!writable.ok) {
     return writable;
@@ -168,7 +187,21 @@ export async function loadExistingPageForWrite(
     );
   }
 
-  const existing = scanned.value.byId.get(id);
+  return repoOk(scanned.value.byId.get(id));
+}
+
+export async function loadExistingPageForWrite(
+  ctx: RepoContext,
+  id: string,
+  baseVersion: string,
+  action: WriteAction,
+): Promise<RepoResult<ScannedPage>> {
+  const found = await findPageForWrite(ctx, id, action);
+  if (!found.ok) {
+    return found;
+  }
+
+  const existing = found.value;
   if (existing === undefined) {
     return repoErr(
       "CONFLICT",
@@ -206,7 +239,7 @@ export async function loadExistingPageForWrite(
  */
 export async function verifyFileUnchangedOnDisk(
   existing: ScannedPage,
-  action: "saving" | "moving" | "deleting",
+  action: WriteAction,
 ): Promise<RepoResult<void>> {
   const currentBytes = await readExactFileBytes(existing.fullPath);
   if (currentBytes === null) {
@@ -625,6 +658,7 @@ export async function commitAndRecover(
     createdDirs = [],
     primaryPath,
     isMove = false,
+    alreadyOnDisk = false,
   } = options;
   const affectedPaths = files.map((file) => file.path);
   const pathField = primaryPath ?? affectedPaths[0];
@@ -741,14 +775,17 @@ export async function commitAndRecover(
     return repoOk(verifiedSha);
   }
 
-  const rollback = await rollbackFilesAndIndex(
-    ctx,
-    files,
-    headBefore,
-    createdDirs,
-    true,
-    isMove,
-  );
+  // git itself leaves the index untouched when `commit --only` fails.
+  const rollback: RollbackOutcome = alreadyOnDisk
+    ? { problems: [], notices: [] }
+    : await rollbackFilesAndIndex(
+        ctx,
+        files,
+        headBefore,
+        createdDirs,
+        true,
+        isMove,
+      );
 
   const baseError: RepoError = !commitRes.ok
     ? {
@@ -770,11 +807,11 @@ export async function commitAndRecover(
  * disk, and carry the same page ID in HEAD. Including their removals in the
  * outside commit prevents manual renames from leaving duplicate IDs in git.
  */
-async function findMissingTrackedSameIdPaths(
+export async function findMissingTrackedSameIdPaths(
   ctx: RepoContext,
   pageId: string,
-  excludePath: string,
-): Promise<RepoResult<readonly string[]>> {
+  excludePath?: string,
+): Promise<RepoResult<readonly MissingTrackedPage[]>> {
   const diffRes = await runGit(
     [
       "diff",
@@ -818,7 +855,7 @@ async function findMissingTrackedSameIdPaths(
         candidate.endsWith(".md"),
     );
 
-  const matchingPaths: string[] = [];
+  const matching: MissingTrackedPage[] = [];
   for (const candidatePath of deletedPaths) {
     // Check blob size in HEAD before reading bytes.
     const sizeRes = await runGit(["cat-file", "-s", `HEAD:${candidatePath}`], {
@@ -843,11 +880,15 @@ async function findMissingTrackedSameIdPaths(
 
     const parsed = parsePage(blobRes.value.stdout);
     if (parsed.ok && parsed.value.id === pageId) {
-      matchingPaths.push(candidatePath);
+      matching.push({
+        path: candidatePath,
+        page: parsed.value,
+        bytes: blobRes.value.stdout,
+      });
     }
   }
 
-  return repoOk(matchingPaths);
+  return repoOk(matching);
 }
 
 export async function commitOutsideEditIfNeeded(
@@ -908,7 +949,7 @@ export async function commitOutsideEditIfNeeded(
       if (!missingSameId.ok) {
         return missingSameId;
       }
-      removedOldPaths = missingSameId.value;
+      removedOldPaths = missingSameId.value.map((item) => item.path);
     }
   }
 
